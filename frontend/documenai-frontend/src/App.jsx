@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect } from 'react';
+import { useNavigate } from 'react-router-dom';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Document, Page, pdfjs } from 'react-pdf';
@@ -108,6 +109,7 @@ function VoiceStage() {
 }
 
 export default function App() {
+  const navigate = useNavigate();
   const [messages, setMessages] = useState([
     { role: 'ai', content: 'Welcome to **DocuMentor Cognitive AI** 🚀\n\nUpload a PDF or image document using the sidebar, then ask me anything about it. I use hybrid search, OCR, and multi-step reasoning to give you precise, cited answers.' }
   ]);
@@ -148,6 +150,23 @@ export default function App() {
     } catch (err) {
       alert(`Voice connection failed: ${err.message}`);
     }
+  }
+
+  function handleLogout() {
+    if (dictationActive) {
+      clearDictationResources();
+    }
+
+    setVoiceActive(false);
+    setVoiceData(null);
+    setMemoryOpen(false);
+    setPreviewUrl(null);
+    setSelectedDocs([]);
+    localStorage.removeItem('auth_token');
+    localStorage.removeItem('refresh_token');
+    localStorage.removeItem('user');
+    sessionStorage.clear();
+    navigate('/');
   }
 
   function clearDictationResources() {
@@ -573,6 +592,13 @@ export default function App() {
             <span className="pill pill--green">Hybrid Search ✓</span>
             <span className="pill pill--blue">OCR ✓</span>
             <span className="pill pill--purple">LLM Reasoning ✓</span>
+            <button
+              className="pill pill--mode"
+              onClick={handleLogout}
+              title="Log out and return to the landing page"
+            >
+              Logout
+            </button>
           </div>
         </header>
 

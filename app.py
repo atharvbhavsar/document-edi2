@@ -46,7 +46,7 @@ logger.info("Starting...")
 async def upload_file(key: str, file: UploadFile):
     if os.getenv("USAGE_KEY") != key:
         raise HTTPException(status_code=401, detail="Unauthorized access")
-    
+
     # Determine type
     file_ext = file.filename.split('.')[-1].lower() if '.' in file.filename else ''
     file_type = 'pdf'
@@ -112,7 +112,7 @@ class CompareRequest(BaseModel):
 async def question_answer(key: str, body: Question):
     if os.getenv("USAGE_KEY") != key:
         raise HTTPException(status_code=401, detail="Unauthorized access")
-        
+
     try:
         result = controller.search_and_retrieve_result(
             query=body.question,
@@ -125,7 +125,7 @@ async def question_answer(key: str, body: Question):
         logger.error(f"Error in /question: {error_msg}")
         if "rate limit" in error_msg.lower() or "429" in error_msg:
             raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS, 
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail="Groq Rate Limit Exceeded. Please wait a minute before asking another question."
             )
         raise HTTPException(
@@ -140,7 +140,7 @@ async def compare_documents(key: str, body: CompareRequest):
         raise HTTPException(status_code=401, detail="Unauthorized access")
 
     logger.info(f"Compare endpoint received: question={body.question}, selected_doc_ids={body.selected_doc_ids}, type={type(body.selected_doc_ids)}")
-    
+
     try:
         result = controller.compare_documents(
             query=body.question,
@@ -180,25 +180,25 @@ async def get_voice_token():
     # Ensure keys are loaded from env
     api_key = os.getenv('LIVEKIT_API_KEY')
     api_secret = os.getenv('LIVEKIT_API_SECRET')
-    
+
     if not api_key or not api_secret:
         # Fallback for dev if keys not set yet
         api_key = "devkey"
         api_secret = "secret"
-    
+
     from livekit import api
     import uuid
-    
+
     identity = f"user_{uuid.uuid4().hex[:8]}"
     room_name = "documenai_voice_room"
-    
+
     token = api.AccessToken(api_key, api_secret) \
         .with_identity(identity) \
         .with_grants(api.VideoGrants(
             room_join=True,
             room=room_name,
         ))
-    
+
     return {"token": token.to_jwt(), "url": os.getenv('LIVEKIT_URL', 'ws://localhost:7880'), "room": room_name}
 
 
