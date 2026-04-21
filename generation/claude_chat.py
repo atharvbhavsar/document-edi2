@@ -10,7 +10,7 @@ logger = logging.getLogger(__name__)
 
 class ChatClaude(Chat):
 
-    client = anthropic.Anthropic(api_key=os.getenv("CLAUDE_API_KEY"))
+    client = anthropic.Anthropic(api_key=os.getenv("CLAUDE_API_KEY", "dummy_key_to_prevent_import_error"))
 
     def get_final_generated_message(self, query, context, model: str = "claude-3-haiku-20240307"):
         content = super().get_user_rag_prompt(query, context)

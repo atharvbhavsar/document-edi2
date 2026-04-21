@@ -10,9 +10,9 @@ services:
     env_file:
       - .env
   weaviate:
-    image: cr.weaviate.io/semitechnologies/weaviate:1.24.8
+    image: cr.weaviate.io/semitechnologies/weaviate:1.27.0
     ports:
-      - "8080:8080"
+      - "8085:8080"
       - "50051:50051"
     volumes:
       - weaviate_data:/var/lib/weaviate
@@ -29,6 +29,7 @@ services:
 
 volumes:
   weaviate_data:
+
 
 networks:
   mynetwork:

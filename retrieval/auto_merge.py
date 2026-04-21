@@ -4,7 +4,7 @@ import logging
 
 from ingestion.chunking.Chunk import ChildChunk
 from ingestion.storage.storage import Storage
-from ingestion.storage.weaviate import Weaviate
+from ingestion.storage.supabase_storage import SupabaseStorage
 from retrieval.base_retrieval import Retrieval
 from constants import PARENTS_CHUNK_INDEX_NAME
 
@@ -13,8 +13,8 @@ logger = logging.getLogger(__name__)
 
 class AutoMergeRetrieval(Retrieval):
 
-    def __init__(self, storage: Storage = Weaviate()):
-        self.storage = storage
+    def __init__(self, storage: Storage = None):
+        self.storage = storage or SupabaseStorage()
 
     def get_context(self, top_results: List[ChildChunk]):
         logger.debug(f"Auto Merge Retrieval get_context called with top_results ${top_results}")

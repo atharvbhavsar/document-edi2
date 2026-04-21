@@ -1,7 +1,6 @@
 from typing import List
 
 import logging
-from sentence_transformers import SentenceTransformer
 from embeddings.Embeddings import Embeddings
 from ingestion.chunking.Chunk import ChunkBase
 
@@ -15,10 +14,17 @@ class LocalEmbeddings(Embeddings):
         embeddings_model: str = "mixedbread-ai/mxbai-embed-2d-large-v1",
     ):
         logger.debug(f"Local HF Embeddings initialized. Model name = {embeddings_model}")
-        self.model = SentenceTransformer(embeddings_model)
+        self.embeddings_model = embeddings_model
+        self.model = None
 
+
+    def _load_model(self):
+        if self.model is None:
+            from sentence_transformers import SentenceTransformer
+            self.model = SentenceTransformer(self.embeddings_model)
 
     def get_embeddings_for_chunks(self, chunks: List[ChunkBase]):
+        self._load_model()
         texts = [obj.text for obj in chunks]
 
         embeddings = self.model.encode(texts, batch_size=32)
@@ -30,10 +36,12 @@ class LocalEmbeddings(Embeddings):
 
 
     def get_embedding(self, input_str):
+        self._load_model()
         return self.model.encode(input_str).tolist()
 
 
     def get_embeddings_for_list(self, list_of_str: List[str]):
+        self._load_model()
         embeddings = self.model.encode(list_of_str, batch_size=32)
 
         final_obj = []

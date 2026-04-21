@@ -21,7 +21,7 @@ class MultiQueryTranslator(QueryTranslator):
 
     @time_function
     def translate_query_and_generate_context(self, user_id, storage: Storage, query: str, embedding_gen: Embeddings,
-                                             number_of_results: int = 20, query_properties: List[str] = "text"):
+                                             number_of_results: int = 20, query_properties: List[str] = "text", document_ids: list = None):
 
         # Generate alternate queries
         chat: Chat = ChatGroq()
@@ -42,7 +42,8 @@ class MultiQueryTranslator(QueryTranslator):
             cur_context = storage.hybrid_search(user_id=user_id, index_name=CHILD_CHUNKS_INDEX_NAME,
                                                 query_vector=gen_query['embedding'],
                                                 query_str=gen_query['text'], number_of_results=number_of_results,
-                                                query_properties=query_properties)
+                                                query_properties=query_properties,
+                                                document_ids=document_ids)
 
             # Apply Reciprocal Rank Fusion (RRF)
             for i, child_chunk in enumerate(cur_context):

@@ -15,18 +15,21 @@ class ChunkBase:
     metadata: object
     user_id: UUID
     document_id: UUID
+    page_number: int | None = None
+    chunk_type: str = 'paragraph'
+    section_title: str | None = None
 
 
 @dataclass
 class ParentChunk(ChunkBase):
 
-    number_of_children: int
+    number_of_children: int = 0
 
 
 @dataclass
 class ChildChunk(ChunkBase):
 
-    parent_id: UUID | None
+    parent_id: UUID | None = None
     score: int = 0
 
 

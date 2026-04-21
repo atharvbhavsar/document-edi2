@@ -45,7 +45,7 @@ class Storage(ABC):
         pass
 
     @abstractmethod
-    def add_doc_for_user(self, name: str, document_id: UUID, user_id: UUID):
+    def add_doc_for_user(self, name: str, document_id: UUID, user_id: UUID, file_type: str = 'pdf', file_size: int = 0, page_count: int = 0, storage_url: str = None):
         pass
 
     @abstractmethod

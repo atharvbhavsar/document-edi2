@@ -11,7 +11,7 @@ logger = logging.getLogger(__name__)
 
 class ChatOpenAI(Chat):
 
-    client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+    client = OpenAI(api_key=os.getenv("OPENAI_API_KEY", "dummy_key_to_prevent_import_error"))
 
     def get_final_generated_message(self, query, context, model: str = "gpt-3.5-turbo"):
         content = super().get_user_rag_prompt(query, context)

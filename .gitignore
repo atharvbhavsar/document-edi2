@@ -5,9 +5,15 @@
 data/markdowns/*
 data/pdf/*
 data/pkl/*
-__pycache__
+data/uploads/*
+__pycache__/
 *.json
 .DS_STORE
-venv
+venv/
 evaluation/default.sqlite
 evaluation/.streamlit
+error.log
+node_modules/
+frontend/documenai-frontend/node_modules/
+frontend/documenai-frontend/dist/
+*.pyc

@@ -105,11 +105,13 @@ class Weaviate(Storage):
 
                     logger.debug(f"Property value {property_value}")
                     logger.debug(f"Obj Vector {obj_vector}")
-                    batch.add_object(properties=property_value, vector=obj_vector, uuid=props['chunk_id'])
-
-
-
-
+                    
+                    if isinstance(obj_vector, list) or (hasattr(obj_vector, 'tolist') and callable(getattr(obj_vector, 'tolist'))):
+                        if hasattr(obj_vector, 'tolist'):
+                            obj_vector = obj_vector.tolist()
+                        batch.add_object(properties=property_value, vector={"default": obj_vector}, uuid=props['chunk_id'])
+                    else:
+                        batch.add_object(properties=property_value, vector=obj_vector, uuid=props['chunk_id'])
     def delete_index(self, index_name: str):
         logger.warning(f"delete_index called for Index {index_name}")
         if self.client.collections.exists(index_name):
@@ -121,27 +123,32 @@ class Weaviate(Storage):
 
         return self.create_chunk_from_weaviate_objects(index_name, element)
 
-    def vector_search(self, user_id: UUID, index_name: str, query_vector, number_of_results: int = 20):
+    def vector_search(self, user_id: UUID, index_name: str, query_vector, document_id: UUID = None, number_of_results: int = 20):
         logger.debug(f"vector search Index {index_name}")
+        search_filter = Filter.by_property("user_id").equal(user_id)
+        if document_id:
+            search_filter = search_filter & Filter.by_property("document_id").equal(document_id)
+
         response = self.client.collections.get(index_name).query.near_vector(
-            filters=Filter.by_property("user_id").equal(user_id),
+            filters=search_filter,
             near_vector=query_vector,
             limit=number_of_results
         )
 
-        # results = [entry.properties['text'] for entry in response.objects]
-
         response_chunks = []
-
         for obj in response.objects:
             response_chunks.append(self.create_chunk_from_weaviate_objects(index_name, obj))
 
         return response_chunks
 
-    def hybrid_search(self, user_id: UUID, index_name: str, query_vector, query_str: str, number_of_results: int = 20, query_properties: List[str]="text"):
+    def hybrid_search(self, user_id: UUID, index_name: str, query_vector, query_str: str, document_id: UUID = None, number_of_results: int = 20, query_properties: List[str]="text"):
         logger.debug(f"hybrid search Index: {index_name}, Query : {query_str}, Query Properties : {query_properties}")
+        search_filter = Filter.by_property("user_id").equal(user_id)
+        if document_id:
+            search_filter = search_filter & Filter.by_property("document_id").equal(document_id)
+
         response = self.client.collections.get(index_name).query.hybrid(
-            filters=Filter.by_property("user_id").equal(user_id),
+            filters=search_filter,
             query=query_str,
             query_properties=[query_properties],
             vector=query_vector,
@@ -150,13 +157,23 @@ class Weaviate(Storage):
         )
 
         response_chunks = []
-
         logger.debug(f"Response from weaviate for hybrid search : {response}")
 
         for obj in response.objects:
             response_chunks.append(self.create_chunk_from_weaviate_objects(index_name, obj))
 
         return response_chunks
+
+    def get_all_documents(self, user_id: UUID):
+        try:
+            response = self.client.collections.get(DOCUMENT_INDEX_NAME).query.fetch_objects(
+                filters=Filter.by_property("user_id").equal(user_id),
+                limit=100
+            )
+            return [{"name": obj.properties["name"], "document_id": obj.properties["document_id"]} for obj in response.objects]
+        except Exception as e:
+            logger.error(f"Failed to fetch documents: {e}")
+            return []
 
 
     def add_doc_for_user(self, name: str, document_id: UUID, user_id: UUID):
