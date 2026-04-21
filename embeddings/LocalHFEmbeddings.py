@@ -11,7 +11,7 @@ class LocalEmbeddings(Embeddings):
 
     def __init__(
         self,
-        embeddings_model: str = "mixedbread-ai/mxbai-embed-2d-large-v1",
+        embeddings_model: str = "sentence-transformers/all-MiniLM-L6-v2",
     ):
         logger.debug(f"Local HF Embeddings initialized. Model name = {embeddings_model}")
         self.embeddings_model = embeddings_model

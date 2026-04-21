@@ -1,47 +1,69 @@
-from typing import List
-
-from openai import OpenAI
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
+import logging
+from typing import List
+from openai import OpenAI
 from embeddings.Embeddings import Embeddings
 from ingestion.chunking.Chunk import ChunkBase
 
-PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
+logger = logging.getLogger(__name__)
 
 class OpenAIEmbeddings(Embeddings):
+    """
+    Cloud-based embeddings using OpenAI's API.
+    Solves local OOM / Memory issues and provides high performance.
+    """
 
-    def __init__(
-        self,
-        embeddings_model: str = "text-embedding-3-small"
-    ):
-        self.client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
-        self.model = embeddings_model
+    def __init__(self, model: str = "text-embedding-3-large", dimensions: int = 1024):
+        self.api_key = os.getenv("OPENAI_API_KEY")
+        if not self.api_key:
+            raise ValueError("OPENAI_API_KEY is not set in environment variables.")
+        
+        self.client = OpenAI(api_key=self.api_key)
+        self.model = model
+        self.dimensions = dimensions
+        logger.info(f"OpenAI Embeddings initialized with model {model} and {dimensions} dims.")
 
     def get_embeddings_for_chunks(self, chunks: List[ChunkBase]):
+        if not chunks:
+            return chunks
+            
         texts = [obj.text for obj in chunks]
-
-        with ThreadPoolExecutor() as executor:
-            # Submit all tasks to the executor
-            future_to_text = {executor.submit(self.get_embedding, text): text for text in texts}
-
-            # Collect the results as they are completed
-            results = []
-            for future in as_completed(future_to_text):
-                try:
-                    result = future.result()
-                    results.append(result)
-                except Exception as exc:
-                    print(f'Generated an exception: {exc}')
-
-        for obj, embedding in zip(chunks, results):
-            obj.embeddings = embedding
+        
+        # OpenAI supports batching (up to 2048 texts per request)
+        response = self.client.embeddings.create(
+            input=texts,
+            model=self.model,
+            dimensions=self.dimensions
+        )
+        
+        for obj, emb_data in zip(chunks, response.data):
+            obj.embeddings = emb_data.embedding
 
         return chunks
 
     def get_embedding(self, input_str):
-        return self.client.embeddings.create(input=[input_str], model=self.model).data[0].embedding
+        response = self.client.embeddings.create(
+            input=[input_str],
+            model=self.model,
+            dimensions=self.dimensions
+        )
+        return response.data[0].embedding
 
     def get_embeddings_for_list(self, list_of_str: List[str]):
-        raise NotImplementedError()
-        pass
+        if not list_of_str:
+            return []
+            
+        response = self.client.embeddings.create(
+            input=list_of_str,
+            model=self.model,
+            dimensions=self.dimensions
+        )
+        
+        final_obj = []
+        for text, emb_data in zip(list_of_str, response.data):
+            final_obj.append({
+                "text": text,
+                "embedding": emb_data.embedding
+            })
+            
+        return final_obj

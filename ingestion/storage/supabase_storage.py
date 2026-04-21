@@ -73,9 +73,21 @@ class SupabaseStorage(Storage):
 
     def _api_rpc(self, function_name: str, params: dict):
         url = f"{self.base_url}/api/database/rpc/{function_name}"
-        resp = requests.post(url, headers=self.headers, json=params)
-        resp.raise_for_status()
-        return resp.json()
+        logger.debug(f"🔹 RPC CALL: {function_name} with params: {list(params.keys())}")
+        try:
+            resp = requests.post(url, headers=self.headers, json=params, timeout=10)
+            logger.debug(f"📊 RPC Response Status: {resp.status_code}")
+            if resp.status_code == 300:
+                logger.error(f"❌ RPC returned 300 (Multiple Choices) - RPC function may not exist: {function_name}")
+                logger.error(f"Response: {resp.text}")
+                return []
+            resp.raise_for_status()
+            result = resp.json()
+            logger.debug(f"✅ RPC {function_name} returned {len(result) if isinstance(result, list) else 'non-list'} items")
+            return result
+        except Exception as e:
+            logger.error(f"❌ RPC {function_name} failed: {str(e)}")
+            return []
 
     def _api_raw_sql(self, query: str, params: list = None):
         url = f"{self.base_url}/api/database/advance/rawsql"
@@ -114,6 +126,9 @@ class SupabaseStorage(Storage):
                 row["document_id"] = str(props["document_id"])
                 row["prev_id"] = str(props["prev_id"]) if props["prev_id"] else None
                 row["next_id"] = str(props["next_id"]) if props["next_id"] else None
+                row["page_number"] = props.get("page_number", 1)
+                row["chunk_type"] = props.get("chunk_type", "paragraph")
+                row["section_title"] = props.get("section_title")
 
                 if table == "child_chunks":
                     row["parent_id"] = str(props["parent_id"]) if props.get("parent_id") else None
@@ -183,7 +198,7 @@ class SupabaseStorage(Storage):
     def hybrid_search(self, user_id: UUID, index_name: str, query_vector, query_str: str,
                       document_ids: list = None, number_of_results: int = 20,
                       query_properties: List[str] = "text"):
-        logger.debug(f"Hybrid search on {index_name}")
+        logger.debug(f"🔍 Hybrid search on {index_name}")
 
         if hasattr(query_vector, 'tolist'):
             query_vector = query_vector.tolist()
@@ -202,7 +217,13 @@ class SupabaseStorage(Storage):
             if document_ids and len(document_ids) == 1:
                 params["filter_document_id"] = str(document_ids[0])
             
+            logger.debug(f"📤 Calling RPC match_child_chunks_hybrid...")
             data = self._api_rpc("match_child_chunks_hybrid", params)
+
+            if not data or len(data) == 0:
+                logger.warning(f"⚠️ RPC returned 0 results. Trying fallback SQL search...")
+                # FALLBACK: Use simple SQL-based retrieval
+                return self._fallback_search(user_id, query_vector, query_str, document_ids, number_of_results)
 
             response_chunks = []
             for obj in (data if isinstance(data, list) else []):
@@ -213,7 +234,7 @@ class SupabaseStorage(Storage):
                     if str(chunk.document_id) not in [str(d) for d in document_ids]:
                         continue
 
-                chunk.score = obj.get("similarity", 0) # Store similarity
+                chunk.score = obj.get("similarity", 0)
                 chunk.page_number = obj.get("page_number", 1)
                 chunk.chunk_type = obj.get("chunk_type", 'paragraph')
                 chunk.section_title = obj.get("section_title", None)
@@ -221,10 +242,67 @@ class SupabaseStorage(Storage):
 
                 if len(response_chunks) >= number_of_results:
                     break
-                    
+            
+            logger.info(f"✅ Hybrid search returned {len(response_chunks)} chunks")        
             return response_chunks
         except Exception as e:
-            logger.error(f"Hybrid search failed: {e}")
+            logger.error(f"❌ Hybrid search failed: {e}. Trying fallback...")
+            return self._fallback_search(user_id, query_vector, query_str, document_ids, number_of_results)
+
+    def _fallback_search(self, user_id: UUID, query_vector, query_str: str, document_ids: list = None, number_of_results: int = 20):
+        """Fallback: Simple vector search when RPC fails."""
+        logger.info(f"🔄 Using FALLBACK search (RPC unavailable)")
+        
+        try:
+            # Simple SQL query - just use vector distance, no full-text search
+            doc_filter = ""
+            if document_ids:
+                doc_ids_str = ", ".join([f"'{str(d)}'" for d in document_ids])
+                doc_filter = f"AND document_id IN ({doc_ids_str})"
+            
+            query = f"""
+            SELECT 
+              id, text, user_id, document_id, parent_id, page_number, chunk_type, section_title,
+              1 - (embedding <=> '{str(query_vector)}'::vector) as similarity
+            FROM child_chunks
+            WHERE user_id = '{str(user_id)}' {doc_filter}
+            ORDER BY embedding <=> '{str(query_vector)}'::vector
+            LIMIT {number_of_results};
+            """
+            
+            logger.debug(f"📋 Fallback SQL: Executing vector search...")
+            result = self._api_raw_sql(query)
+            
+            if not result or 'rows' not in result:
+                logger.warning(f"❌ Fallback search returned no results")
+                return []
+            
+            rows = result.get('rows', [])
+            logger.info(f"✅ Fallback search found {len(rows)} chunks")
+            
+            chunks = []
+            for row in rows:
+                chunk = ChildChunk(
+                    chunk_id=row.get('id'),
+                    parent_id=row.get('parent_id'),
+                    next_id=row.get('next_id'),
+                    prev_id=row.get('prev_id'),
+                    text=row.get('text', ''),
+                    embeddings=[],
+                    metadata={},
+                    user_id=row.get('user_id'),
+                    document_id=row.get('document_id'),
+                    page_number=row.get('page_number', 1),
+                    chunk_type=row.get('chunk_type', 'paragraph'),
+                    section_title=row.get('section_title'),
+                    score=row.get('similarity', 0)
+                )
+                chunks.append(chunk)
+            
+            return chunks
+            
+        except Exception as e:
+            logger.error(f"❌ Fallback search also failed: {e}")
             return []
 
     def get_all_documents(self, user_id: UUID):
@@ -277,6 +355,9 @@ class SupabaseStorage(Storage):
                 metadata={},
                 user_id=obj.get("user_id"),
                 document_id=obj.get("document_id"),
+                page_number=obj.get("page_number", 1),
+                chunk_type=obj.get("chunk_type", "paragraph"),
+                section_title=obj.get("section_title"),
                 score=obj.get("similarity", 0)
             )
         else:
@@ -289,5 +370,8 @@ class SupabaseStorage(Storage):
                 embeddings=[],
                 metadata={},
                 user_id=obj.get("user_id"),
-                document_id=obj.get("document_id")
+                document_id=obj.get("document_id"),
+                page_number=obj.get("page_number", 1),
+                chunk_type=obj.get("chunk_type", "paragraph"),
+                section_title=obj.get("section_title")
             )

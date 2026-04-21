@@ -1,4 +1,6 @@
 from typing import List
+import re
+import html
 
 from embeddings.Embeddings import Embeddings
 from ingestion.chunking.Chunk import ParentChunk, ChildChunk
@@ -125,36 +127,70 @@ class Chunker:
 
 
     def split_text(self, text: str) -> List[dict]:
+        text = html.unescape(text)
+
+        page_regex = re.compile(r"\[Page\s+(\d+)\]", re.IGNORECASE)
+        page_splits = []
+        current_page = 1
+        cursor = 0
+        matches = list(page_regex.finditer(text))
+
+        if matches:
+            for i, match in enumerate(matches):
+                start = match.start()
+                if start > cursor:
+                    page_splits.append((current_page, text[cursor:start]))
+
+                current_page = int(match.group(1))
+                next_start = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+                page_splits.append((current_page, text[match.end():next_start]))
+                cursor = next_start
+        else:
+            page_splits = [(1, text)]
+
         # Pass 1: Semantic structure split
-        md_docs = self.markdown_splitter.split_text(text)
-        
         final_splits = []
-        for doc in md_docs:
-            section_title = doc.metadata.get('Header 4') or doc.metadata.get('Header 3') or doc.metadata.get('Header 2') or doc.metadata.get('Header 1')
-            
-            # Identify basic type 
-            # If doc.page_content has markdown tables:
-            chunk_type = 'table' if '|---' in doc.page_content else 'paragraph'
-            
-            # Pass 2: Character limits
-            if len(doc.page_content) > 800:
-                char_splits = self.child_text_splitter.split_text(doc.page_content)
-                for s in char_splits:
+
+        for page_number, page_text in page_splits:
+            if not page_text.strip():
+                continue
+
+            md_docs = self.markdown_splitter.split_text(page_text)
+            for doc in md_docs:
+                section_title = doc.metadata.get('Header 4') or doc.metadata.get('Header 3') or doc.metadata.get('Header 2') or doc.metadata.get('Header 1')
+                content = doc.page_content
+                lowered = content.lower()
+
+                if '|---' in content or ('|' in content and '\n|' in content):
+                    chunk_type = 'table'
+                elif '![Figure:' in content or 'figure' in lowered or 'diagram' in lowered:
+                    chunk_type = 'figure_caption'
+                elif ('=' in content and any(math_op in content for math_op in ['+', '-', '*', '/', '^', '∑', '∫', '√'])) or 'formula' in lowered or 'equation' in lowered:
+                    chunk_type = 'formula'
+                elif section_title and len(content.split('\n')) <= 3:
+                    chunk_type = 'heading'
+                else:
+                    chunk_type = 'paragraph'
+
+                # Pass 2: Character limits
+                if len(content) > 800:
+                    char_splits = self.child_text_splitter.split_text(content)
+                    for s in char_splits:
+                        final_splits.append({
+                            "text": s,
+                            "metadata": doc.metadata,
+                            "section_title": section_title,
+                            "chunk_type": chunk_type,
+                            "page_number": page_number,
+                        })
+                else:
                     final_splits.append({
-                        "text": s,
+                        "text": content,
                         "metadata": doc.metadata,
                         "section_title": section_title,
                         "chunk_type": chunk_type,
-                        "page_number": 1 # Note: LlamaParse needs to inject this if multi-page
+                        "page_number": page_number,
                     })
-            else:
-                final_splits.append({
-                    "text": doc.page_content,
-                    "metadata": doc.metadata,
-                    "section_title": section_title,
-                    "chunk_type": chunk_type,
-                    "page_number": 1
-                })
         
         logger.info(f"Split text into {len(final_splits)} structured chunks")
         return final_splits

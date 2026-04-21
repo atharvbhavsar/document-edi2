@@ -13,3 +13,12 @@ python-multipart
 trulens-eval==0.27.2
 groq
 streamlit
+transformers
+pdf2image
+Pillow
+livekit
+livekit-agents
+livekit-plugins-openai
+livekit-plugins-deepgram
+livekit-plugins-silero
+livekit-plugins-cartesia

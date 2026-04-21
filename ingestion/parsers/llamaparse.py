@@ -20,6 +20,9 @@ class PdfParser(BaseParserPDF):
         self.result_type = result_type
         self.parsing_instructs = parsing_instructs
 
+    async def get_text_from_pdf(self, file_path: str):
+        return await self.parse_file(file_path)
+
     async def parse_file(self, file_path: str):
         logger.debug(f"Starting LlamaParse job for: {file_path}")
         parser = LlamaParse(

@@ -13,9 +13,9 @@ class ChatGroq(Chat):
 
     client = Groq(api_key=os.getenv("GROQ_API_KEY"))
 
-    def get_final_generated_message(self, query, context, model: str = "llama-3.1-8b-instant", conversation_history=None):
+    def get_final_generated_message(self, query, context, model: str = "llama-3.1-8b-instant", conversation_history=None, analysis: dict = None):
         """Generate a response with full conversation history (multi-turn memory)."""
-        content = super().get_user_rag_prompt(query, context)
+        content = super().get_user_rag_prompt(query, context, analysis)
         return self.call_api_with_history(
             model=model,
             system_prompt=super().get_system_prompt(),

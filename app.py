@@ -1,5 +1,7 @@
-from pydantic import BaseModel
+from dotenv import load_dotenv
+load_dotenv()
 
+from pydantic import BaseModel
 from DocumentController import DocumentController
 from generation.groq_chat import ChatGroq
 from util import setup_logging
@@ -10,9 +12,8 @@ from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 import logging
 import os
-from dotenv import load_dotenv
+import requests
 
-load_dotenv()
 setup_logging()
 logger = logging.getLogger(__name__)
 app = FastAPI()
@@ -63,9 +64,10 @@ async def upload_file(key: str, file: UploadFile):
             file_object.write(await file.read())
 
         doc_id = await controller.process_file_and_store(file_location, file_type=file_type)
-        return {"status": "success", "doc_id": doc_id, "file_path": file_location, "file_type": file_type}
+        return {"status": "success", "doc_id": str(doc_id), "file_path": file_location, "file_type": file_type}
     except Exception as e:
-        return {"error": str(e)}
+        logger.error(f"Upload failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/documents")
 async def get_documents(key: str, user_id: str = "a84080ee-b3d3-4269-bb8a-ff3887a90edb"):
@@ -101,18 +103,76 @@ class Question(BaseModel):
     reply_context: Optional[str] = None
 
 
+class CompareRequest(BaseModel):
+    question: str
+    selected_doc_ids: List[UUID]
+
+
 @app.post("/question")
 async def question_answer(key: str, body: Question):
     if os.getenv("USAGE_KEY") != key:
         raise HTTPException(status_code=401, detail="Unauthorized access")
         
-    result = controller.search_and_retrieve_result(
-        query=body.question,
-        selected_doc_ids=body.selected_doc_ids,
-        reply_context=body.reply_context
-    )
+    try:
+        result = controller.search_and_retrieve_result(
+            query=body.question,
+            selected_doc_ids=body.selected_doc_ids,
+            reply_context=body.reply_context
+        )
+        return result
+    except Exception as e:
+        error_msg = str(e)
+        logger.error(f"Error in /question: {error_msg}")
+        if "rate limit" in error_msg.lower() or "429" in error_msg:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS, 
+                detail="Groq Rate Limit Exceeded. Please wait a minute before asking another question."
+            )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Backend Error: {error_msg}"
+        )
 
-    return result
+
+@app.post("/compare-documents")
+async def compare_documents(key: str, body: CompareRequest):
+    if os.getenv("USAGE_KEY") != key:
+        raise HTTPException(status_code=401, detail="Unauthorized access")
+
+    logger.info(f"Compare endpoint received: question={body.question}, selected_doc_ids={body.selected_doc_ids}, type={type(body.selected_doc_ids)}")
+    
+    try:
+        result = controller.compare_documents(
+            query=body.question,
+            selected_doc_ids=body.selected_doc_ids,
+        )
+        return result
+    except Exception as e:
+        error_msg = str(e)
+        logger.error(f"Error in /compare-documents: {error_msg}", exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Comparison failed: {error_msg}"
+        )
+
+
+@app.get("/memory")
+async def get_memory(key: str, user_id: str = "a84080ee-b3d3-4269-bb8a-ff3887a90edb"):
+    if os.getenv("USAGE_KEY") != key:
+        raise HTTPException(status_code=401, detail="Unauthorized access")
+
+    from uuid import UUID
+    return controller.get_research_memory(UUID(user_id))
+
+
+@app.delete("/memory")
+async def clear_memory(key: str, user_id: str = "a84080ee-b3d3-4269-bb8a-ff3887a90edb"):
+    if os.getenv("DELETE_INDEX_KEY") != key:
+        raise HTTPException(status_code=401, detail="Unauthorized access")
+
+    from uuid import UUID
+    controller.clear_research_memory(UUID(user_id))
+    return Response(status_code=202)
 
 @app.get("/voice/token")
 async def get_voice_token():
@@ -140,6 +200,55 @@ async def get_voice_token():
         ))
     
     return {"token": token.to_jwt(), "url": os.getenv('LIVEKIT_URL', 'ws://localhost:7880'), "room": room_name}
+
+
+@app.post("/speech-to-text")
+async def speech_to_text(key: str, file: UploadFile):
+    if os.getenv("USAGE_KEY") != key:
+        raise HTTPException(status_code=401, detail="Unauthorized access")
+
+    api_key = os.getenv("DEEPGRAM_API_KEY")
+    if not api_key:
+        raise HTTPException(status_code=500, detail="Speech transcription is not configured")
+
+    audio_bytes = await file.read()
+    if not audio_bytes:
+        raise HTTPException(status_code=400, detail="No audio data received")
+
+    params = {
+        "model": "nova-3",
+        "language": "multi",
+        "smart_format": "true",
+        "punctuate": "true",
+        "detect_language": "true",
+    }
+
+    headers = {
+        "Authorization": f"Token {api_key}",
+        "Content-Type": file.content_type or "audio/webm",
+    }
+
+    response = requests.post(
+        "https://api.deepgram.com/v1/listen",
+        params=params,
+        headers=headers,
+        data=audio_bytes,
+        timeout=60,
+    )
+    response.raise_for_status()
+
+    payload = response.json()
+    results = payload.get("results", {})
+    channels = results.get("channels", [])
+    alternatives = channels[0].get("alternatives", []) if channels else []
+    transcript = alternatives[0].get("transcript", "") if alternatives else ""
+
+    return {
+        "text": transcript,
+        "language": payload.get("metadata", {}).get("detected_language")
+            or payload.get("metadata", {}).get("language"),
+        "raw": payload,
+    }
 
 
 

@@ -12,7 +12,7 @@ import {
 } from '@livekit/components-react';
 import { Track } from 'livekit-client';
 import '@livekit/components-styles';
-import { askQuestion, uploadFile, getDocuments, deleteDocument, getVoiceToken } from './api';
+import { askQuestion, compareDocuments, uploadFile, getDocuments, deleteDocument, getVoiceToken, transcribeAudio, getMemory, clearMemory } from './api';
 import './App.css';
 
 pdfjs.GlobalWorkerOptions.workerSrc = `//unpkg.com/pdfjs-dist@${pdfjs.version}/build/pdf.worker.min.mjs`;
@@ -123,7 +123,16 @@ export default function App() {
   const [numPages, setNumPages] = useState(null);
   const [voiceActive, setVoiceActive] = useState(false);
   const [voiceData, setVoiceData] = useState(null); // { token, url }
+  const [dictationActive, setDictationActive] = useState(false);
+  const [dictationStatus, setDictationStatus] = useState('');
+  const [queryMode, setQueryMode] = useState('ask');
+  const [memoryOpen, setMemoryOpen] = useState(false);
+  const [memoryData, setMemoryData] = useState({ history: [], facts: [] });
+  const [memoryLoading, setMemoryLoading] = useState(false);
   const pageRefs = useRef({});
+  const mediaStreamRef = useRef(null);
+  const mediaRecorderRef = useRef(null);
+  const recordedChunksRef = useRef([]);
 
   async function handleToggleVoice() {
     if (voiceActive) {
@@ -131,7 +140,7 @@ export default function App() {
       setVoiceData(null);
       return;
     }
-    
+
     try {
       const data = await getVoiceToken();
       setVoiceData(data);
@@ -141,6 +150,118 @@ export default function App() {
     }
   }
 
+  function clearDictationResources() {
+    if (mediaRecorderRef.current) {
+      mediaRecorderRef.current.ondataavailable = null;
+      mediaRecorderRef.current.onstop = null;
+      mediaRecorderRef.current.onerror = null;
+      mediaRecorderRef.current = null;
+    }
+
+    if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach((track) => track.stop());
+      mediaStreamRef.current = null;
+    }
+
+    recordedChunksRef.current = [];
+    setDictationActive(false);
+  }
+
+  function stopDictation() {
+    const recorder = mediaRecorderRef.current;
+    if (!recorder) {
+      clearDictationResources();
+      return;
+    }
+
+    setDictationStatus('Uploading audio...');
+    recorder.stop();
+  }
+
+  async function startDictation() {
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      alert('Microphone recording is not supported in this browser. Try Chrome or Edge.');
+      return;
+    }
+
+    clearDictationResources();
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+
+      const preferredMimeTypes = [
+        'audio/webm;codecs=opus',
+        'audio/webm',
+        'audio/ogg;codecs=opus',
+        'audio/ogg',
+      ];
+      const mimeType = preferredMimeTypes.find((type) => MediaRecorder.isTypeSupported(type)) || '';
+      const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+      mediaRecorderRef.current = recorder;
+      recordedChunksRef.current = [];
+
+      setDictationActive(true);
+      setDictationStatus('Listening... click again to stop and transcribe');
+
+      recorder.ondataavailable = (event) => {
+        if (event.data.size > 0) {
+          recordedChunksRef.current.push(event.data);
+        }
+      };
+
+      recorder.onerror = () => {
+        setDictationStatus('Recording failed');
+        clearDictationResources();
+      };
+
+      recorder.onstop = async () => {
+        const audioBlob = new Blob(recordedChunksRef.current, {
+          type: recorder.mimeType || 'audio/webm',
+        });
+
+        clearDictationResources();
+
+        if (!audioBlob.size) {
+          setDictationStatus('No speech detected');
+          return;
+        }
+
+        try {
+          setDictationStatus('Transcribing...');
+          const result = await transcribeAudio(audioBlob);
+          const transcript = (result.text || '').trim();
+
+          if (!transcript) {
+            setDictationStatus(`No transcript returned${result.language ? ` (${result.language})` : ''}`);
+            return;
+          }
+
+          setInput((current) => {
+            const currentText = current.trim();
+            return [currentText, transcript].filter(Boolean).join(currentText ? ' ' : '');
+          });
+          setDictationStatus(result.language ? `Transcribed ${result.language}` : 'Transcribed');
+        } catch (err) {
+          setDictationStatus(`Transcription failed: ${err.message}`);
+        }
+      };
+
+      recorder.start();
+    } catch (err) {
+      clearDictationResources();
+      setDictationStatus(`Microphone access failed: ${err.message}`);
+    }
+  }
+
+  async function toggleDictation() {
+    if (dictationActive) {
+      stopDictation();
+      return;
+    }
+
+    await startDictation();
+  }
 
   function onDocumentLoadSuccess({ numPages }) {
     setNumPages(numPages);
@@ -149,6 +270,7 @@ export default function App() {
   useEffect(() => {
     loadDocuments();
   }, []);
+
   const [replyTo, setReplyTo] = useState(null); // { index, content }
   const [chatAttach, setChatAttach] = useState(null); // { file, previewUrl }
   const fileRef = useRef();
@@ -167,6 +289,36 @@ export default function App() {
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages]);
+
+  useEffect(() => {
+    return () => {
+      clearDictationResources();
+    };
+  }, []);
+
+  async function loadMemoryPanel() {
+    setMemoryLoading(true);
+    try {
+      const mem = await getMemory();
+      setMemoryData(mem || { history: [], facts: [] });
+    } catch (err) {
+      setMemoryData({ history: [], facts: [] });
+      setMessages(prev => [...prev, { role: 'ai', content: `❌ Failed to load memory: ${err.message}` }]);
+    } finally {
+      setMemoryLoading(false);
+    }
+  }
+
+  async function handleClearMemory() {
+    if (!confirm('Clear all research memory for this user?')) return;
+    const ok = await clearMemory();
+    if (ok) {
+      setMemoryData({ history: [], facts: [] });
+      setMessages(prev => [...prev, { role: 'ai', content: '🧹 Research memory cleared.' }]);
+    } else {
+      setMessages(prev => [...prev, { role: 'ai', content: '❌ Could not clear memory.' }]);
+    }
+  }
 
   async function loadDocuments() {
     try {
@@ -251,7 +403,15 @@ export default function App() {
         await loadDocuments();
         if (res.doc_id) scopedDocs = [res.doc_id];
       }
-      const res = await askQuestion(q, scopedDocs, currentReply?.content);
+      let res;
+      if (queryMode === 'compare') {
+        if (scopedDocs.length < 2) {
+          throw new Error('Select at least 2 documents for compare mode.');
+        }
+        res = await compareDocuments(q, scopedDocs);
+      } else {
+        res = await askQuestion(q, scopedDocs, currentReply?.content);
+      }
       setMessages(prev => {
         const updated = [...prev];
         updated[updated.length - 1] = { 
@@ -378,6 +538,31 @@ export default function App() {
             )}
           </div>
           <div className="topbar__pills">
+            <button
+              className={`pill ${queryMode === 'ask' ? 'pill--mode-active' : 'pill--mode'}`}
+              onClick={() => setQueryMode('ask')}
+              title="Standard grounded Q&A"
+            >
+              Ask Mode
+            </button>
+            <button
+              className={`pill ${queryMode === 'compare' ? 'pill--mode-active' : 'pill--mode'}`}
+              onClick={() => setQueryMode('compare')}
+              title="Cross-document comparison mode"
+            >
+              Compare Mode
+            </button>
+            <button
+              className="pill pill--memory"
+              onClick={async () => {
+                const next = !memoryOpen;
+                setMemoryOpen(next);
+                if (next) await loadMemoryPanel();
+              }}
+              title="Open research memory"
+            >
+              Memory
+            </button>
             <button 
               className={`pill pill--voice ${voiceActive ? 'pill--voice-active' : ''}`} 
               onClick={handleToggleVoice}
@@ -464,11 +649,29 @@ export default function App() {
                 >
                   📎
                 </label>
+                <button
+                  type="button"
+                  className={`input-bar__voice ${dictationActive ? 'input-bar__voice--active' : ''}`}
+                  title={dictationActive ? 'Stop recording' : 'Speak to Doc (Multilingual)'}
+                  onClick={toggleDictation}
+                >
+                  {dictationActive ? (
+                    <span className="voice-btn-content">
+                      <span className="stop-icon">⏹</span>
+                      <span className="pulse-text">Stop</span>
+                    </span>
+                  ) : (
+                    <span className="voice-btn-content">
+                      <span className="mic-icon">🎙️</span>
+                      <span className="mic-text">Speak</span>
+                    </span>
+                  )}
+                </button>
                 <textarea
                   ref={textareaRef}
                   className="input-bar__textarea"
                   rows={1}
-                  placeholder="Ask anything about your documents..."
+                  placeholder="Ask anything about your documents or tap the mic to dictate..."
                   value={input}
                   onChange={e => setInput(e.target.value)}
                   onKeyDown={handleKeyDown}
@@ -481,9 +684,53 @@ export default function App() {
                   {thinking ? '⏳' : chatAttach ? '⬆' : '↑'}
                 </button>
               </div>
-              <p className="input-bar__hint">Press Enter to send · Shift+Enter for new line</p>
+              <p className="input-bar__hint">Press Enter to send · Shift+Enter for new line · Mic auto-transcribes multiple languages</p>
+              {dictationStatus && <p className="input-bar__status">{dictationStatus}</p>}
             </div>
           </div>
+
+          {memoryOpen && (
+            <aside className="memory-pane">
+              <div className="memory-pane__header">
+                <span>Research Memory</span>
+                <div className="memory-pane__actions">
+                  <button onClick={loadMemoryPanel} className="memory-pane__btn">↻ Refresh</button>
+                  <button onClick={handleClearMemory} className="memory-pane__btn memory-pane__btn--danger">Clear</button>
+                  <button onClick={() => setMemoryOpen(false)} className="memory-pane__btn">✕</button>
+                </div>
+              </div>
+              <div className="memory-pane__body">
+                {memoryLoading ? (
+                  <p className="memory-pane__empty">Loading memory...</p>
+                ) : (
+                  <>
+                    <div className="memory-pane__section">
+                      <h4>Facts ({memoryData?.facts?.length || 0})</h4>
+                      {(memoryData?.facts || []).length === 0 ? (
+                        <p className="memory-pane__empty">No facts stored yet.</p>
+                      ) : (memoryData.facts || []).slice().reverse().map((f, i) => (
+                        <div key={i} className="memory-fact">
+                          <div className="memory-fact__text">{f.fact}</div>
+                          <div className="memory-fact__meta">{(f.source_docs || []).join(', ') || 'Unknown source'}</div>
+                        </div>
+                      ))}
+                    </div>
+                    <div className="memory-pane__section">
+                      <h4>History ({memoryData?.history?.length || 0})</h4>
+                      {(memoryData?.history || []).length === 0 ? (
+                        <p className="memory-pane__empty">No conversation history yet.</p>
+                      ) : (memoryData.history || []).slice().reverse().map((h, i) => (
+                        <div key={i} className="memory-history">
+                          <span className={`memory-role memory-role--${h.role}`}>{h.role}</span>
+                          <span>{h.content}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </>
+                )}
+              </div>
+            </aside>
+          )}
 
           {/* Preview Pane - Side by Side layout */}
           {previewUrl && (

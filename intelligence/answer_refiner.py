@@ -54,13 +54,14 @@ class AnswerRefiner:
             # 2. Fix common LLM JSON escaping issues
             # Replace single backslashes not followed by valid escape chars
             import re
-            # This is a basic attempt to fix unescaped backslashes which commonly break json.loads
-            # We also strip control characters that might have been included
-            clean_response = re.sub(r'[\x00-\x1F\x7F]', '', clean_response)
+            # This is a basic attempt to fix unescaped control chars, but we EXCLUDE \n and \r
+            # so we don't destroy Markdown tables!
+            clean_response = re.sub(r'[\x00-\x09\x0B-\x0C\x0E-\x1F\x7F]', '', clean_response)
                 
-            return json.loads(clean_response)
+            return json.loads(clean_response, strict=False)
         except Exception as e:
-            logger.error(f"AnswerRefiner failed: {e}")
+            logger.error(f"AnswerRefiner JSON parsing failed! Raw string was: {clean_response}")
+            logger.error(f"AnswerRefiner Error details: {e}")
             return {
                 "refined_answer": raw_answer,
                 "confidence": 0.5,

@@ -1,6 +1,7 @@
 import logging
 import uuid
 import os
+import re
 from uuid import UUID
 
 from embeddings.Embeddings import Embeddings
@@ -20,6 +21,10 @@ from retrieval.base_retrieval import Retrieval
 from retrieval.sentence_window import SentenceWindowRetrieval
 from util import get_dataclass_fields, async_time_function
 from ingestion.parsers.table_transformer_parser import TableTransformerParser
+from intelligence.research_memory import ResearchMemoryStore
+
+
+logger = logging.getLogger(__name__)
 
 
 class DocumentController:
@@ -27,7 +32,6 @@ class DocumentController:
     Takes in text and splitter, embedding, storage objects
     Creates child and parent chunks, creates embeddings for child chunks, stores everything in storage
     """
-
 
     def __init__(self, splitter: TextSplitter = None,
                  embedding: Embeddings = None,
@@ -68,6 +72,75 @@ COMPLETENESS: Process the entire document. Write the FULL content - do not summa
 """)
         self.query_translator: QueryTranslator = MultiQueryTranslator()
         self.table_parser = TableTransformerParser()
+        self.memory_store = ResearchMemoryStore()
+
+        self.ocr_engine = os.getenv("OCR_ENGINE", "llamaparse").strip().lower()
+        if self.ocr_engine == "chandra":
+            try:
+                from ingestion.parsers.chandra_ocr_parser import ChandraOCRParser
+                self.chandra_parser = ChandraOCRParser()
+                logger.info("OCR engine set to Chandra (Hugging Face)")
+            except Exception as exc:
+                self.chandra_parser = None
+                logger.warning(f"Failed to initialize Chandra OCR. Falling back to LlamaParse/TableTransformer: {exc}")
+        else:
+            self.chandra_parser = None
+
+    def _get_history(self, user_id: UUID):
+        return self.memory_store.get_history(str(user_id), limit=12)
+
+    def _append_history(self, user_id: UUID, role: str, content: str):
+        self.memory_store.append_history(str(user_id), role, content, limit=24)
+
+    def _prioritize_chunks_for_query(self, query: str, chunks: list):
+        q = query.lower()
+        
+        # AGGRESSIVE numeric detection
+        is_numeric_query = bool(re.search(r"\b(highest|lowest|max|minimum|total|sum|count|average|mean|revenue|profit|sales|price|top \d+|bottom \d+)\b", q))
+        prefer_tables = is_numeric_query or bool(re.search(r"\b(table|rows?|columns?|dataset|percent|%|number)s?\b", q))
+        prefer_figures = bool(re.search(r"\b(figure|fig\.|diagram|chart|plot|image|sketch|caption)\b", q))
+        prefer_formula = bool(re.search(r"\b(formula|equation|derive|proof|theorem)\b", q))
+
+        def score(chunk):
+            ctype = (getattr(chunk, "chunk_type", "") or "").lower()
+            base = getattr(chunk, "score", 0.0) or 0.0
+            boost = 0.0
+            
+            # MASSIVE boost for tables on numeric queries (0.5 instead of 0.25)
+            if prefer_tables and ctype == "table":
+                boost += 0.5 if is_numeric_query else 0.25
+            
+            if prefer_figures and ctype == "figure_caption":
+                boost += 0.25
+            if prefer_formula and ctype == "formula":
+                boost += 0.25
+            
+            return base + boost
+
+        sorted_chunks = sorted(chunks, key=score, reverse=True)
+        
+        # For numeric queries: prioritize tables, limit context
+        if is_numeric_query:
+            # Move all table chunks to front
+            tables = [c for c in sorted_chunks if (getattr(c, "chunk_type", "") or "").lower() == "table"]
+            non_tables = [c for c in sorted_chunks if (getattr(c, "chunk_type", "") or "").lower() != "table"]
+            sorted_chunks = tables + non_tables
+        
+        return sorted_chunks
+
+    def get_research_memory(self, user_id: UUID):
+        return {
+            "history": self.memory_store.get_history(str(user_id), limit=20),
+            "facts": self.memory_store.get_facts(str(user_id), limit=30),
+        }
+
+    def clear_research_memory(self, user_id: UUID):
+        self.memory_store.clear_user(str(user_id))
+
+    def _store_fact_from_answer(self, user_id: UUID, answer: str, sources: list):
+        fact = answer.strip().split("\n")[0]
+        source_docs = sorted({s.get("document_name", "Unknown") for s in sources})
+        self.memory_store.append_fact(str(user_id), fact=fact[:500], source_docs=source_docs)
 
     @async_time_function
     async def process_file_and_store(self, file_path: str, file_type: str = 'pdf', user_id: UUID = UUID("a84080ee-b3d3-4269-bb8a-ff3887a90edb")):
@@ -102,13 +175,21 @@ COMPLETENESS: Process the entire document. Write the FULL content - do not summa
         logging.info(f"Parsing document ({file_type}) with high-fidelity engine: {file_path}")
         try:
             if file_type == 'pdf':
-                # Use LlamaParse for PDFs
-                text = await self.pdf_parser.parse_file(file_path)
+                if self.ocr_engine == "chandra" and self.chandra_parser is not None:
+                    logger.info(f"Using Chandra OCR for PDF: {file_path}")
+                    text = await self.chandra_parser.parse_file(file_path)
+                else:
+                    # Use LlamaParse for PDFs
+                    text = await self.pdf_parser.parse_file(file_path)
                 page_count = max(1, len(text) // 3000)
             else:
-                # Use Microsoft Table Transformer + OCR for Images
-                logging.info(f"Using LayoutLM/Table Transformer for image: {file_path}")
-                text = self.table_parser.parse_image(file_path)
+                if self.ocr_engine == "chandra" and self.chandra_parser is not None:
+                    logger.info(f"Using Chandra OCR for image: {file_path}")
+                    text = self.chandra_parser.parse_image(file_path)
+                else:
+                    # Use Microsoft Table Transformer + OCR for Images
+                    logging.info(f"Using LayoutLM/Table Transformer for image: {file_path}")
+                    text = self.table_parser.parse_image(file_path)
                 page_count = 1
         except Exception as e:
             logging.error(f"High-fidelity parsing failed for {file_path}: {e}")
@@ -163,6 +244,13 @@ COMPLETENESS: Process the entire document. Write the FULL content - do not summa
         # 2. Retrieval
         context_chunks = self.query_translator.translate_query_and_generate_context(
             user_id, self.storage, query, self.embedding, document_ids=selected_doc_ids)
+        context_chunks = self._prioritize_chunks_for_query(query, context_chunks)
+
+        # 2b. REDUCE CONTEXT FOR NUMERIC QUERIES (only get top 3-4 chunks instead of many)
+        if analysis.get("requires_numeric"):
+            context_chunks = context_chunks[:4]  # Limit to 4 chunks for numeric queries
+        else:
+            context_chunks = context_chunks[:8]  # Keep 8 for regular queries
 
         # Enrich chunks with document names for meaningful sources
         user_docs = self.storage.get_all_documents(user_id)
@@ -174,15 +262,30 @@ COMPLETENESS: Process the entire document. Write the FULL content - do not summa
         enhanced_context = self.retrieval.get_context(context_chunks)
         logging.debug(f"Final context retrieved: {len(enhanced_context)} chunks")
 
+        conversation_history = self._get_history(user_id)
+        if reply_context:
+            conversation_history = conversation_history + [{"role": "assistant", "content": reply_context}]
+
         # 3. Generation
         from generation.groq_chat import ChatGroq
         chat = ChatGroq()
-        raw_response = chat.get_final_generated_message(query, enhanced_context)
+        raw_response = chat.get_final_generated_message(query, enhanced_context, conversation_history=conversation_history, analysis=analysis)
+
+        # 3b. CLEAN RESPONSE FOR NUMERIC QUERIES
+        from intelligence.answer_formatter import AnswerFormatter
+        formatter = AnswerFormatter()
+        final_answer = formatter.clean_response(raw_response, requires_numeric=analysis.get("requires_numeric", False))
 
         # 4. Refinement / Quality Control
         from intelligence.answer_refiner import AnswerRefiner
         refiner = AnswerRefiner()
-        refined_output = refiner.refine_answer(raw_response, context_chunks)
+        refined_output = refiner.refine_answer(final_answer, context_chunks)
+
+        refined_answer = refined_output.get('refined_answer', final_answer)
+        confidence = refined_output.get('confidence', 0.0)
+
+        if confidence < 0.45:
+            refined_answer = "I could not find this information in the selected document."
         
         # Prepare structured sources for the frontend
         sources = []
@@ -198,10 +301,135 @@ COMPLETENESS: Process the entire document. Write the FULL content - do not summa
                 })
                 seen_sources.add(source_key)
 
+        self._append_history(user_id, "user", query)
+        self._append_history(user_id, "assistant", refined_answer)
+        self._store_fact_from_answer(user_id, refined_answer, sources)
+
         return {
-            "answer": refined_output.get('refined_answer', raw_response),
-            "confidence": refined_output.get('confidence', 0.0),
+            "answer": refined_answer,
+            "confidence": confidence,
             "sources": sources
+        }
+
+    def compare_documents(self, query: str, selected_doc_ids: list, user_id: UUID = UUID("a84080ee-b3d3-4269-bb8a-ff3887a90edb")):
+        logging.info(f"🔍 COMPARE MODE: query='{query}', selected_doc_ids={selected_doc_ids}, count={len(selected_doc_ids) if selected_doc_ids else 0}")
+        
+        # Validate input
+        if not selected_doc_ids or len(selected_doc_ids) < 2:
+            error_msg = f"Please select at least two documents for comparison. Received: {len(selected_doc_ids) if selected_doc_ids else 0} documents"
+            logging.warning(f"❌ {error_msg}")
+            return {
+                "answer": error_msg,
+                "confidence": 0.0,
+                "sources": [],
+            }
+
+        user_docs = self.storage.get_all_documents(user_id)
+        doc_map = {str(d['document_id']): d['name'] for d in user_docs}
+        logging.info(f"📚 Available docs: {list(doc_map.keys())}")
+
+        snippets = []
+        all_sources = []
+        doc_results = {}
+        
+        # Retrieve chunks for EACH document
+        for idx, doc_id in enumerate(selected_doc_ids):
+            logging.info(f"🔎 Retrieving chunks for doc {idx+1}/{len(selected_doc_ids)}: {doc_id}")
+            
+            try:
+                # Convert to string if UUID
+                doc_id_str = str(doc_id) if not isinstance(doc_id, str) else doc_id
+                
+                # Get chunks specific to this document
+                doc_chunks = self.query_translator.translate_query_and_generate_context(
+                    user_id, self.storage, query, self.embedding, document_ids=[doc_id]
+                )
+                
+                logging.info(f"✅ Retrieved {len(doc_chunks)} chunks for doc {doc_id_str}")
+                
+                if len(doc_chunks) == 0:
+                    logging.warning(f"⚠️ No chunks found for document {doc_id_str}")
+                    doc_chunks = []
+                
+                doc_chunks = self._prioritize_chunks_for_query(query, doc_chunks)[:6]
+                doc_name = doc_map.get(doc_id_str, f"Document {doc_id_str[:8]}")
+                
+                # Store results per document
+                doc_results[doc_name] = {
+                    'chunks': doc_chunks,
+                    'text': []
+                }
+                
+                for c in doc_chunks:
+                    chunk_text = f"**{doc_name}** | Page {getattr(c, 'page_number', '?')} | {getattr(c, 'chunk_type', 'text')}\n{c.text[:1000]}"
+                    doc_results[doc_name]['text'].append(chunk_text)
+                    snippets.append(chunk_text)
+                    all_sources.append({
+                        "document_id": doc_id_str,
+                        "document_name": doc_name,
+                        "page_number": c.page_number,
+                        "text": c.text[:200] + "..."
+                    })
+                    
+            except Exception as e:
+                logging.error(f"❌ Error retrieving chunks for {doc_id}: {str(e)}", exc_info=True)
+                doc_name = doc_map.get(str(doc_id), f"Document {str(doc_id)[:8]}")
+                doc_results[doc_name] = {'chunks': [], 'text': [f"[Unable to retrieve content: {str(e)}]"]}
+        
+        # Check if we have any content at all
+        total_chunks = sum(len(v['chunks']) for v in doc_results.values())
+        logging.info(f"📊 Total chunks retrieved across {len(doc_results)} documents: {total_chunks}")
+        
+        if total_chunks == 0:
+            error_msg = "Unable to retrieve content from the selected documents. Please ensure documents are properly indexed."
+            logging.warning(f"❌ {error_msg}")
+            return {
+                "answer": error_msg,
+                "confidence": 0.0,
+                "sources": [],
+            }
+        
+        # Build comparison prompt
+        from generation.groq_chat import ChatGroq
+        chat = ChatGroq()
+        
+        # Enhanced comparison prompt
+        system_prompt = """You are an expert document comparison analyst.
+
+TASK: Compare the provided documents based on the user's query.
+
+RULES:
+1. Use ONLY the provided document excerpts - do not use external knowledge
+2. Structure your response with clear sections:
+   - Document Summaries (key points from each document)
+   - Key Similarities
+   - Key Differences  
+   - Conclusions
+3. Use bullet points for readability
+4. Include citations like [Document A, Page X] where applicable
+5. If a topic is not covered in a document, explicitly state "Not covered in {document_name}"
+
+CRITICAL: If you cannot find relevant information in the provided excerpts, say so explicitly."""
+
+        user_message = f"""Compare these documents based on the query: "{query}"
+
+{chr(10).join(snippets)}
+
+Provide a structured comparison using the format outlined above."""
+
+        logging.info(f"📤 Sending to LLM for comparison...")
+        answer = chat.call_api(query="", system_prompt=system_prompt, user_message=user_message)
+
+        self._append_history(user_id, "user", f"[COMPARE {len(selected_doc_ids)} docs] {query}")
+        self._append_history(user_id, "assistant", answer)
+        self._store_fact_from_answer(user_id, answer, all_sources)
+
+        logging.info(f"✅ Comparison completed. Sources count: {len(all_sources)}")
+        
+        return {
+            "answer": answer,
+            "confidence": 0.75 if total_chunks >= 3 else 0.6,
+            "sources": all_sources[:30],
         }
 
     def get_all_documents(self, user_id: UUID = UUID("a84080ee-b3d3-4269-bb8a-ff3887a90edb")):
