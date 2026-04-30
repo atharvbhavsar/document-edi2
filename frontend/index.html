@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1.0"/>
+<title>EDI2 — Document R&D Assistant</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet"/>
+<link rel="stylesheet" href="/static/style.css"/>
+</head>
+<body>
+<!-- Sidebar -->
+<aside id="sidebar">
+  <div class="sidebar-header">
+    <div class="logo">
+      <div class="logo-icon">⬡</div>
+      <div>
+        <div class="logo-title">EDI2</div>
+        <div class="logo-sub">Document R&D Assistant</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="sidebar-section">
+    <div class="section-label">KNOWLEDGE LIBRARY</div>
+    <div id="doc-stats" class="doc-stats">
+      <span id="stat-docs">0 docs</span>
+      <span id="stat-chunks">0 chunks</span>
+    </div>
+  </div>
+
+  <div class="sidebar-section">
+    <div class="upload-zone" id="upload-zone">
+      <div class="upload-icon">📂</div>
+      <div class="upload-text">Drop PDFs or Images here</div>
+      <div class="upload-sub">or click to browse</div>
+      <input type="file" id="file-input" multiple accept=".pdf,.png,.jpg,.jpeg,.tiff" hidden/>
+    </div>
+    <div id="upload-progress" class="upload-progress hidden"></div>
+  </div>
+
+  <div class="sidebar-section">
+    <div class="section-label">DOCUMENTS</div>
+    <div id="doc-list" class="doc-list">
+      <div class="empty-state">No documents yet.<br/>Upload your first PDF above.</div>
+    </div>
+  </div>
+
+  <div class="sidebar-footer">
+    <button class="btn-ghost" onclick="clearHistory()">🗑 Clear Chat</button>
+  </div>
+</aside>
+
+<!-- Main Panel -->
+<main id="main">
+  <!-- Tab Bar -->
+  <div class="tab-bar">
+    <button class="tab active" data-tab="chat" onclick="switchTab('chat',this)">💬 Ask & Research</button>
+    <button class="tab" data-tab="compare" onclick="switchTab('compare',this)">⚖️ Compare Docs</button>
+    <button class="tab" data-tab="summarize" onclick="switchTab('summarize',this)">📄 Summarize</button>
+  </div>
+
+  <!-- ── TAB: CHAT ── -->
+  <div id="tab-chat" class="tab-content active">
+    <div class="chat-filter">
+      <span class="filter-label">Search in:</span>
+      <div id="filter-chips" class="filter-chips">
+        <span class="chip chip-all active" onclick="toggleAllDocs(this)">All Documents</span>
+      </div>
+    </div>
+    <div class="chat-filter" style="padding-top:0">
+      <span class="filter-label">Type:</span>
+      <div class="filter-chips">
+        <span class="chip type-chip" data-type="text" onclick="toggleTypeChip(this)">📝 Text</span>
+        <span class="chip type-chip" data-type="table" onclick="toggleTypeChip(this)">📊 Tables</span>
+        <span class="chip type-chip" data-type="image" onclick="toggleTypeChip(this)">🖼️ Images</span>
+      </div>
+    </div>
+    <div id="chat-messages" class="chat-messages">
+      <div class="welcome-msg">
+        <div class="welcome-icon">🔬</div>
+        <h2>R&D Document Intelligence</h2>
+        <p>Upload multi-page PDFs with tables, sketches & text. Ask complex research questions across all your documents.</p>
+        <div class="feature-grid">
+          <div class="feature-card">📑 Multi-page PDFs</div>
+          <div class="feature-card">📊 Table Extraction</div>
+          <div class="feature-card">🔍 Semantic Search</div>
+          <div class="feature-card">🤖 Gemini AI</div>
+        </div>
+      </div>
+    </div>
+    <div class="chat-input-area">
+      <div class="input-row">
+        <textarea id="question-input" placeholder="Ask a research question across your documents…" rows="1" onkeydown="handleKey(event)"></textarea>
+        <button id="send-btn" class="btn-send" onclick="sendQuestion()">
+          <span>Send</span><span class="btn-icon">→</span>
+        </button>
+      </div>
+      <div class="input-hint">Press Enter to send · Shift+Enter for new line</div>
+    </div>
+  </div>
+
+  <!-- ── TAB: COMPARE ── -->
+  <div id="tab-compare" class="tab-content hidden">
+    <div class="compare-container">
+      <h2 class="panel-title">Compare Documents Side-by-Side</h2>
+      <p class="panel-sub">Select 2+ documents then ask a comparison question</p>
+      <div class="section-label mt16">SELECT DOCUMENTS TO COMPARE</div>
+      <div id="compare-doc-list" class="compare-doc-list"></div>
+      <textarea id="compare-question" class="compare-input" placeholder="e.g. Compare the stress test results between the two reports…" rows="3"></textarea>
+      <button class="btn-primary" onclick="runCompare()">⚖️ Compare Documents</button>
+      <div id="compare-result" class="compare-result hidden"></div>
+    </div>
+  </div>
+
+  <!-- ── TAB: SUMMARIZE ── -->
+  <div id="tab-summarize" class="tab-content hidden">
+    <div class="compare-container">
+      <h2 class="panel-title">AI Document Summarizer</h2>
+      <p class="panel-sub">Generate a comprehensive R&D summary of any uploaded document</p>
+      <div class="section-label mt16">SELECT DOCUMENT</div>
+      <div id="summarize-doc-list" class="compare-doc-list"></div>
+      <button class="btn-primary" onclick="runSummarize()">📄 Generate Summary</button>
+      <div id="summarize-result" class="compare-result hidden"></div>
+    </div>
+  </div>
+</main>
+
+<!-- Toast -->
+<div id="toast" class="toast hidden"></div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
