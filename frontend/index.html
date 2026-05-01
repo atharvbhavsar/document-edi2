@@ -126,6 +126,21 @@
   </div>
 </main>
 
+<!-- ── PDF Viewer Modal ── -->
+<div id="pdf-modal" class="modal hidden">
+  <div class="modal-content">
+    <div class="modal-header">
+      <h3 id="pdf-modal-title">Document Viewer</h3>
+      <button class="btn-close" onclick="closePdfModal()">✕</button>
+    </div>
+    <div class="modal-body" id="pdf-modal-body">
+      <div id="pdf-page-container" class="pdf-page-container">
+        <!-- Image and highlight box will be injected here -->
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- Toast -->
 <div id="toast" class="toast hidden"></div>
 

@@ -181,3 +181,63 @@ Structure the summary as:
         except Exception as e:
             logger.error(f"Cohere summarize error: {e}")
             return f"Summary error: {str(e)}"
+
+    def generate_suggestions(self,
+                             question: str,
+                             answer: str,
+                             context_chunks: List[Dict]) -> List[str]:
+        """
+        Generate 3 smart follow-up question suggestions based on the Q&A context.
+        Returns a list of suggestion strings. Falls back to [] on any error.
+        """
+        try:
+            client = _get_client()
+
+            # Build a short context snapshot (page numbers + topic hints)
+            topics = []
+            seen_pages = set()
+            for c in context_chunks[:6]:
+                pg = c.get("page_number", "?")
+                ctype = c.get("chunk_type", "text")
+                if pg not in seen_pages:
+                    seen_pages.add(pg)
+                    preview = c.get("text", "")[:120].replace("\n", " ")
+                    topics.append(f"Page {pg} [{ctype}]: {preview}...")
+
+            context_hint = "\n".join(topics)
+
+            prompt = (
+                f"The user asked: \"{question}\"\n\n"
+                f"The assistant answered:\n{answer[:600]}\n\n"
+                f"Document context involved:\n{context_hint}\n\n"
+                "Based on this conversation, generate exactly 3 short, specific, and useful "
+                "follow-up questions the user might want to ask next. "
+                "Rules:\n"
+                "- Each question must be on its own line starting with '- '\n"
+                "- Make them concrete and relevant to the document content\n"
+                "- Do NOT number them, do NOT add any explanation\n"
+                "- Each must be under 12 words\n"
+                "Output only the 3 questions, nothing else."
+            )
+
+            response = client.chat(
+                message=prompt,
+                model=self.model_name,
+                temperature=0.6,   # slightly creative for variety
+            )
+
+            raw = response.text.strip()
+            suggestions = []
+            for line in raw.splitlines():
+                line = line.strip().lstrip("-•* ").strip()
+                if line and len(line) > 5 and "?" in line or len(line) > 8:
+                    suggestions.append(line)
+                if len(suggestions) == 3:
+                    break
+
+            logger.info(f"  [SUGGEST] Generated {len(suggestions)} suggestions")
+            return suggestions[:3]
+
+        except Exception as e:
+            logger.warning(f"Suggestion generation failed (non-critical): {e}")
+            return []

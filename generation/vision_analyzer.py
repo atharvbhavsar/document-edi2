@@ -51,6 +51,84 @@ def _load_model():
         logger.error(f"Failed to load Gemini Vision: {e}")
 
 
+def analyze_image_for_ingestion(image_path: str,
+                                context_text: str = "") -> Optional[str]:
+    """
+    Deep visual analysis for PDF ingestion pipeline.
+    Runs ONCE per image at upload time. Result is stored in ChromaDB.
+
+    This function is optimized for understanding:
+      - Complex flowcharts and activity diagrams
+      - UML diagrams (class, sequence, use case)
+      - System architecture diagrams
+      - Data flow diagrams
+      - Network topology diagrams
+      - Tables rendered as images
+      - Charts and graphs
+      - Handwritten notes and whiteboard photos
+      - Technical schematics
+    """
+    _load_model()
+    if not _model_loaded:
+        return None
+
+    if not os.path.exists(image_path):
+        return None
+
+    try:
+        import google.generativeai as genai
+        from PIL import Image
+
+        img = Image.open(image_path).convert("RGB")
+
+        ctx = f"\nCONTEXT FROM THE SAME PAGE:\n{context_text[:600]}\n" if context_text else ""
+
+        prompt = (
+            "You are an expert technical document analyst. Study this image carefully and provide "
+            "a comprehensive, structured analysis.\n"
+            f"{ctx}\n"
+            "ANALYSIS INSTRUCTIONS:\n\n"
+            "1. VISUAL TYPE: What kind of visual is this?\n"
+            "   (flowchart / UML class diagram / sequence diagram / system architecture / "
+            "ER diagram / data flow / network diagram / bar chart / pie chart / table / "
+            "screenshot / photo / handwritten note / mathematical formula / other)\n\n"
+            "2. COMPLETE TEXT EXTRACTION: List EVERY piece of text visible in the image.\n"
+            "   - All box/node labels\n"
+            "   - All arrow labels\n"
+            "   - All axis labels and data values\n"
+            "   - All headings and annotations\n\n"
+            "3. STRUCTURE & FLOW: Describe the structure in detail:\n"
+            "   - For flowcharts: trace each path from start to end, decision points, branches\n"
+            "   - For UML: describe each class, method, relationship, multiplicity\n"
+            "   - For architecture: describe each layer, service, component and how they connect\n"
+            "   - For charts: describe trends, peaks, data patterns, key insights\n"
+            "   - For tables: describe columns, rows, and the key data\n\n"
+            "4. RELATIONSHIPS: Explain how elements connect:\n"
+            "   - Arrow directions and what they represent (data flow, control, dependency)\n"
+            "   - Parent-child relationships\n"
+            "   - Input → Process → Output sequences\n\n"
+            "5. PURPOSE: What is the main message or purpose of this visual?\n"
+            "   What would a reader learn from this diagram?\n\n"
+            "Be thorough and precise. Use the exact text/labels visible in the image."
+        )
+
+        response = _model.generate_content(
+            [prompt, img],
+            generation_config=genai.types.GenerationConfig(
+                temperature=0.1,       # low = precise and factual
+                max_output_tokens=2000, # more room for complex diagrams
+            )
+        )
+
+        result = response.text.strip()
+        logger.info(f"  [VISION-INGEST] {os.path.basename(image_path)}: {result[:100]}...")
+        return result
+
+    except Exception as e:
+        logger.warning(f"  [VISION-INGEST] Failed on {os.path.basename(image_path)}: {e}")
+        return None
+
+
 def analyze_image(image_path: str, user_question: str = "",
                   context_text: str = "") -> Optional[str]:
     """

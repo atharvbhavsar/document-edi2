@@ -166,6 +166,9 @@ class ChromaStore:
                 "image_path": chunk.get("image_path") or "",
                 "caption": chunk.get("caption") or "",
                 "figure_label": chunk.get("figure_label") or "",
+                "gemini_caption": chunk.get("gemini_caption") or "",  # Gemini Vision at ingestion
+                "llava_caption": chunk.get("llava_caption") or "",
+                "bbox": str(chunk.get("bbox") or ""),  # stored as string "[x0,y0,x1,y1]"
             })
         try:
             batch_size = 500
@@ -287,6 +290,15 @@ class ChromaStore:
 
             for text, meta, dist in zip(docs_list, metas_list, dists_list):
                 score = max(0.0, 1.0 - dist)
+                # Parse bbox back from stored string "[x0,y0,x1,y1]"
+                bbox_raw = meta.get("bbox") or ""
+                bbox = None
+                if bbox_raw and bbox_raw.startswith("["):
+                    try:
+                        import ast
+                        bbox = ast.literal_eval(bbox_raw)
+                    except Exception:
+                        bbox = None
                 chunks.append({
                     "text": text,
                     "doc_id": meta.get("doc_id"),
@@ -296,11 +308,61 @@ class ChromaStore:
                     "image_path": meta.get("image_path") or None,
                     "caption": meta.get("caption") or None,
                     "figure_label": meta.get("figure_label") or None,
+                    "gemini_caption": meta.get("gemini_caption") or None,
+                    "llava_caption": meta.get("llava_caption") or None,
+                    "bbox": bbox,
                     "score": round(score, 4),
                 })
             return sorted(chunks, key=lambda x: x["score"], reverse=True)
         except Exception as e:
             logger.error(f"Image Search failed: {e}")
+            return []
+
+    def get_image_by_figure_label(self, figure_label: str, user_id: str,
+                                  doc_ids: Optional[List[str]] = None) -> List[Dict]:
+        """
+        TIER-1: Exact figure label match — pure DB lookup, zero AI cost.
+        When user asks for 'fig 7', this returns it directly and instantly.
+        """
+        try:
+            total = self.image_chunks_col.count()
+            if total == 0:
+                return []
+
+            # Build where filter with exact figure_label match
+            conditions = [
+                {"user_id": user_id},
+                {"figure_label": figure_label},
+            ]
+            if doc_ids and len(doc_ids) == 1:
+                conditions.append({"doc_id": doc_ids[0]})
+            elif doc_ids and len(doc_ids) > 1:
+                conditions.append({"doc_id": {"$in": doc_ids}})
+
+            where_filter = {"$and": conditions}
+
+            results = self.image_chunks_col.get(
+                where=where_filter,
+                include=["documents", "metadatas"],
+            )
+
+            chunks = []
+            for text, meta in zip(results.get("documents") or [], results.get("metadatas") or []):
+                chunks.append({
+                    "text": text,
+                    "doc_id": meta.get("doc_id"),
+                    "user_id": meta.get("user_id"),
+                    "page_number": meta.get("page_number", 1),
+                    "chunk_type": meta.get("chunk_type", "embedded_image"),
+                    "image_path": meta.get("image_path") or None,
+                    "caption": meta.get("caption") or None,
+                    "figure_label": meta.get("figure_label") or None,
+                    "score": 1.0,  # perfect score — exact match
+                })
+            logger.info(f"  [TIER-1] Exact label '{figure_label}' → {len(chunks)} result(s)")
+            return chunks
+        except Exception as e:
+            logger.error(f"get_image_by_figure_label failed: {e}")
             return []
 
     def get_image_chunks_by_pages(self, pages: List[int], user_id: str,

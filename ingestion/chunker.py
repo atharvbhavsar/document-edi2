@@ -159,18 +159,29 @@ def chunk_pages(pages: List[Dict],
 
         # ── 4. EMBEDDED IMAGE CHUNKS ─────────────────────────────────────────
         for emb_img in page.get("embedded_images", []):
-            caption = emb_img.get("caption", "") or f"Figure on page {page_num}"
-            ocr_content = emb_img.get("ocr_text", "") or ""
-            figure_label = emb_img.get("figure_label") or ""
-            # Build rich searchable text from caption + OCR content
-            img_text_parts = [
-                f"[FIGURE on Page {page_num}]",
-            ]
+            caption        = emb_img.get("caption", "") or f"Figure on page {page_num}"
+            ocr_content    = emb_img.get("ocr_text", "") or ""
+            figure_label   = emb_img.get("figure_label") or ""
+            gemini_caption = emb_img.get("gemini_caption") or ""
+            bbox           = emb_img.get("bbox")  # [x0, y0, x1, y1]
+
+            # Build rich searchable text:
+            # Priority: Gemini deep analysis > BLIP caption > OCR text
+            img_text_parts = [f"[FIGURE on Page {page_num}]"]
             if figure_label:
                 img_text_parts.append(f"Label: {figure_label.replace('_', ' ')}")
+
+            # Gemini Vision is the most valuable — put it first
+            if gemini_caption:
+                img_text_parts.append(f"[GEMINI VISION ANALYSIS]:\n{gemini_caption[:1000]}")
             img_text_parts.append(f"Caption: {caption}")
+
             if ocr_content and len(ocr_content) > 10:
                 img_text_parts.append(f"Text inside image: {ocr_content[:500]}")
+            if bbox:
+                img_text_parts.append(
+                    f"Position on page: x0={bbox[0]} y0={bbox[1]} x1={bbox[2]} y1={bbox[3]}"
+                )
             img_text_parts.append(
                 f"Image dimensions: {emb_img.get('width','?')}x{emb_img.get('height','?')}px"
             )
@@ -186,6 +197,9 @@ def chunk_pages(pages: List[Dict],
                 "image_path": emb_img["image_path"],
                 "caption": caption,
                 "figure_label": figure_label,
+                "gemini_caption": gemini_caption,
+                "llava_caption": None,
+                "bbox": bbox,
                 "section_title": f"Figure (Page {page_num})",
             })
             image_count += 1

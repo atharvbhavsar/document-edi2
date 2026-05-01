@@ -32,7 +32,7 @@ from ingestion.embedder import Embedder
 from ingestion.image_embedder import ImageEmbedder
 from ingestion.chroma_store import ChromaStore
 from generation.cohere_llm import CohereLLM
-from generation.vision_analyzer import analyze_image, is_vision_available
+from generation.vision_analyzer import analyze_image as analyze_image_smart, is_vision_available
 
 # ─── Logging ──────────────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -230,7 +230,6 @@ async def delete_document(doc_id: str, user_id: str = "default_user"):
 async def ask_question(body: QuestionRequest):
     """
     Ask a question. Returns text answer + sources with image URLs where available.
-    Hybrid retrieval: text + table + image chunks all searched together.
     """
     if not body.question.strip():
         raise HTTPException(400, "Question cannot be empty.")
@@ -238,94 +237,170 @@ async def ask_question(body: QuestionRequest):
     try:
         query_vec = embedder.embed(body.question)
 
-        # ── Intent detection ──────────────────────────────────────────────
-        q_lower = body.question.lower()
+        # ── SMART ROUTER ──────────────────────────────────────────────────────
+        # Classify the query intent FIRST, then use the cheapest/fastest path.
+        #
+        # TIER 1: Exact figure label match  → DB lookup (zero AI cost, instant)
+        # TIER 2: Visual/diagram search     → CLIP (local, no API cost)
+        # TIER 3: Explanation of a diagram  → CLIP + Gemini Vision (1 image only)
+        # TIER 4: General text question     → Text RAG only (no images fetched)
 
-        # Step 6: Page filter — detect "page 11", "p.11", "pg 11", etc.
+        q_lower = body.question.lower()
         import re
+
+        # ── Detect page number ────────────────────────────────────────────────
         page_match = re.search(r'(?:page|p\.?|pg\.?)\s*(\d+)', q_lower)
         requested_page = int(page_match.group(1)) if page_match else None
 
-        # Figure label detection — detect "fig 1", "figure 2.3", etc.
+        # ── Detect figure/image label ("fig 7", "figure 3", "fig. 2") ─────────
         from ingestion.image_captioner import detect_figure_label
         requested_figure = detect_figure_label(q_lower)
         if requested_figure:
             logger.info(f"  [INTENT] User is asking for figure: {requested_figure}")
 
-        # Step 3: Type-aware retrieval keywords
+        # ── Intent flags ───────────────────────────────────────────────────────
         VISUAL_KEYWORDS = [
             "image", "diagram", "figure", "flowchart", "picture",
             "schematic", "draw", "chart", "graph", "illustration",
             "screenshot", "photo", "visual", "architecture", "flow",
-            "show me", "display", "fig"
+            "show me", "display", "fig", "show", "give me"
         ]
-        TABLE_KEYWORDS = ["table", "data table", "comparison table", "matrix"]
+        EXPLAIN_KEYWORDS = [
+            "explain", "describe", "detail", "walk me through", "what does",
+            "how does", "breakdown", "analyse", "analyze", "elaborate"
+        ]
 
-        wants_visuals = any(w in q_lower for w in VISUAL_KEYWORDS) or bool(requested_figure)
-        wants_tables = any(w in q_lower for w in TABLE_KEYWORDS)
+        wants_visuals  = any(w in q_lower for w in VISUAL_KEYWORDS) or bool(requested_figure)
+        wants_explain  = any(w in q_lower for w in EXPLAIN_KEYWORDS)
+        wants_tables   = "table" in q_lower or "comparison" in q_lower
 
-        # Determine chunk types to search
-        if body.filter_type == "table":
-            chunk_types = ["table"]
-        elif body.filter_type == "image":
-            chunk_types = ["page_image", "embedded_image"]
-        elif wants_visuals and wants_tables:
-            chunk_types = None  # search everything
-        elif wants_visuals:
-            chunk_types = ["page_image", "embedded_image", "text"]
-        elif wants_tables:
-            chunk_types = ["table", "text"]
-        else:
-            chunk_types = ["text", "table"]  # default: no images unless asked
-
-        # Retrieve top chunks
+        # ──────────────────────────────────────────────────────────────────────
+        # TIER 1 — EXACT FIGURE LABEL MATCH
+        # If user said "fig 7" → skip all AI, hit DB directly
+        # ──────────────────────────────────────────────────────────────────────
         results = []
-        
-        # 1. Search text and tables using MiniLM embedding
-        if chunk_types is None or "text" in chunk_types or "table" in chunk_types:
-            text_types = [t for t in (chunk_types or ["text", "table"]) if t in ("text", "table")]
+        image_chunks = []
+        text_chunks  = []
+
+        if requested_figure:
+            logger.info(f"  [TIER-1] Exact figure match for: {requested_figure}")
+            exact_images = store.get_image_by_figure_label(
+                figure_label=requested_figure,
+                user_id=body.user_id,
+                doc_ids=body.doc_ids,
+            )
+            if exact_images:
+                logger.info(f"  [TIER-1] Found {len(exact_images)} exact match(es). Using directly.")
+                image_chunks = exact_images[:1]  # only 1 image
+                results = list(image_chunks)
+
+                # Also fetch text from same page for context
+                if image_chunks:
+                    pg = image_chunks[0].get("page_number")
+                    if pg:
+                        pg_text = store.search(
+                            query_embedding=query_vec,
+                            user_id=body.user_id,
+                            doc_ids=body.doc_ids,
+                            chunk_types=["text"],
+                            n_results=5,
+                        )
+                        for t in pg_text:
+                            if t["page_number"] == pg:
+                                results.append(t)
+                                text_chunks.append(t)
+            else:
+                logger.info(f"  [TIER-1] No exact match found, falling back to CLIP...")
+
+        # ──────────────────────────────────────────────────────────────────────
+        # TIER 2 — CLIP SEMANTIC VISUAL SEARCH
+        # User asked about diagram/image but no specific figure label
+        # ──────────────────────────────────────────────────────────────────────
+        if not results and wants_visuals:
+            logger.info("  [TIER-2] CLIP semantic image search...")
+
+            # Text search for context
             text_results = store.search(
                 query_embedding=query_vec,
                 user_id=body.user_id,
                 doc_ids=body.doc_ids,
-                chunk_types=text_types if chunk_types else ["text", "table"],
+                chunk_types=["text", "table"],
+                n_results=8,
+            )
+            results.extend(text_results)
+            text_chunks.extend(text_results)
+
+            # CLIP image search
+            clip_vec = image_embedder.embed_text(body.question)
+            clip_images = store.search_images(
+                query_clip_embedding=clip_vec,
+                user_id=body.user_id,
+                doc_ids=body.doc_ids,
+                n_results=6,
+            )
+
+            # Page priority: if page was specified, keep only that page's images
+            if requested_page and clip_images:
+                page_imgs = [i for i in clip_images if i["page_number"] == requested_page]
+                if page_imgs:
+                    clip_images = page_imgs
+
+            # Keep only the TOP 1 image (highest CLIP score)
+            if clip_images:
+                best_image = clip_images[0]
+                image_chunks = [best_image]
+                results.append(best_image)
+                logger.info(f"  [TIER-2] Best image: page={best_image['page_number']} score={best_image['score']:.3f} label={best_image.get('figure_label') or '-'}")
+
+                # Fallback: also fetch text from that page
+                img_page = best_image.get("page_number")
+                if img_page and not any(t["page_number"] == img_page for t in text_chunks):
+                    page_text = store.search(
+                        query_embedding=query_vec,
+                        user_id=body.user_id,
+                        doc_ids=body.doc_ids,
+                        chunk_types=["text"],
+                        n_results=5,
+                    )
+                    for t in page_text:
+                        if t["page_number"] == img_page:
+                            results.append(t)
+                            text_chunks.append(t)
+            else:
+                # Final fallback: scan image DB by matched text pages
+                logger.info("  [TIER-2] CLIP returned nothing. Scanning image DB by page...")
+                text_pages = list({t["page_number"] for t in text_chunks})
+                if text_pages:
+                    fallback_imgs = store.get_image_chunks_by_pages(
+                        pages=text_pages[:3],
+                        user_id=body.user_id,
+                        doc_ids=body.doc_ids,
+                    )
+                    if fallback_imgs:
+                        image_chunks = [fallback_imgs[0]]
+                        results.append(fallback_imgs[0])
+
+        # ──────────────────────────────────────────────────────────────────────
+        # TIER 4 — TEXT-ONLY RAG
+        # User asked a general question, no visual keywords
+        # ──────────────────────────────────────────────────────────────────────
+        if not results:
+            logger.info("  [TIER-4] Text-only RAG...")
+            chunk_types = ["text", "table"] if not wants_tables else ["table", "text"]
+            text_results = store.search(
+                query_embedding=query_vec,
+                user_id=body.user_id,
+                doc_ids=body.doc_ids,
+                chunk_types=chunk_types,
                 n_results=14,
             )
             results.extend(text_results)
+            text_chunks.extend(text_results)
 
-        # 2. Search images using true multimodal CLIP embedding
-        if chunk_types is None or "page_image" in chunk_types or "embedded_image" in chunk_types:
-            logger.info("  [CLIP] Embedding text query to match against image vectors...")
-            clip_query_vec = image_embedder.embed_text(body.question)
-            image_results = store.search_images(
-                query_clip_embedding=clip_query_vec,
-                user_id=body.user_id,
-                doc_ids=body.doc_ids,
-                n_results=8,
-            )
-            results.extend(image_results)
-
-        # Sort combined results by score
+        # Sort all results
         results = sorted(results, key=lambda x: x["score"], reverse=True)[:14]
 
-        # ── Post-retrieval filtering ──────────────────────────────────────
-
-        # Figure label match — if user asks "fig 1", boost chunks with matching label
-        if requested_figure and results:
-            exact_matches = [r for r in results if r.get("figure_label") == requested_figure]
-            if exact_matches:
-                others = [r for r in results if r.get("figure_label") != requested_figure]
-                results = exact_matches + others[:4]
-                logger.info(f"  [MATCH] Found {len(exact_matches)} exact figure match(es) for {requested_figure}")
-
-        # Page filter — if user asked for a specific page, prioritize those chunks
-        if requested_page and results:
-            page_results = [r for r in results if r["page_number"] == requested_page]
-            if page_results:
-                other_results = [r for r in results if r["page_number"] != requested_page]
-                results = page_results + other_results[:4]
-
-        # Step 7: Debug logging
+        # Debug logging
         for i, c in enumerate(results[:5]):
             logger.info(
                 f"  [Chunk {i}] type={c['chunk_type']} page={c['page_number']} "
@@ -346,114 +421,52 @@ async def ask_question(body: QuestionRequest):
         for chunk in results:
             chunk["doc_name"] = all_docs.get(chunk["doc_id"], "Unknown Document")
 
-        # Separate image chunks from text/table chunks
+        # Re-sync text_chunks and image_chunks after enrichment
         text_chunks  = [c for c in results if c["chunk_type"] in ("text", "table")]
         image_chunks = [c for c in results if c["chunk_type"] in ("page_image", "embedded_image")]
 
-        # ── CRITICAL: Visual enrichment ───────────────────────────────────
-        # When the user asks about a diagram/visual:
-        # 1. If CLIP found image chunks → also fetch text from same pages
-        # 2. If CLIP found NO image chunks → fetch image chunks from pages
-        #    that the text search found (ensures we ALWAYS have visual context)
+        # ──────────────────────────────────────────────────────────────────────
+        # TIER 3 — VISUAL INTELLIGENCE (Gemini Vision)
+        # Only when user explicitly asks to EXPLAIN. Sends ONLY 1 image.
+        # If gemini_caption was pre-computed at ingestion → use it instantly.
+        # ──────────────────────────────────────────────────────────────────────
+        if wants_explain and image_chunks:
+            target   = image_chunks[0]  # already the most relevant 1
+            img_path = target.get("image_path")
+            pg       = target.get("page_number", "?")
 
-        if wants_visuals:
-            text_pages = {c["page_number"] for c in text_chunks}
-
-            # Case 1: We have image chunks — fetch surrounding text
-            if image_chunks:
-                image_pages = {c["page_number"] for c in image_chunks}
-                missing_text_pages = image_pages - {c["page_number"] for c in text_chunks}
-                if missing_text_pages:
-                    logger.info(f"  [ENRICH] Fetching text from pages {missing_text_pages}")
-                    page_text_results = store.search(
-                        query_embedding=query_vec,
-                        user_id=body.user_id,
-                        doc_ids=body.doc_ids,
-                        chunk_types=["text"],
-                        n_results=20,
-                    )
-                    for ptr in page_text_results:
-                        if ptr["page_number"] in missing_text_pages:
-                            ptr["doc_name"] = all_docs.get(ptr["doc_id"], "Unknown Document")
-                            results.append(ptr)
-                            text_chunks.append(ptr)
-
-            # Case 2: No image chunks found — fallback to fetching image chunks
-            # from the pages returned by text search. This handles CLIP failures.
-            if not image_chunks and text_pages:
-                logger.info(f"  [FALLBACK] No CLIP images found. Fetching image chunks from text pages {text_pages}...")
-                # Search image collection with text embedding as fallback
-                fallback_images = store.search_images(
-                    query_clip_embedding=image_embedder.embed_text(body.question),
-                    user_id=body.user_id,
-                    doc_ids=body.doc_ids,
-                    n_results=12,
+            # ── FAST PATH: reuse pre-computed Gemini ingestion caption ──────
+            existing_gemini = target.get("gemini_caption") or ""
+            if existing_gemini and len(existing_gemini) > 50:
+                logger.info(f"  [TIER-3] Using pre-computed Gemini caption for page {pg} (instant)")
+                target["text"] = (
+                    f"[GEMINI VISION ANALYSIS — Page {pg}]\n"
+                    f"{existing_gemini}\n\n"
+                    f"[Original caption]: {target.get('caption', '')}"
                 )
-                if not fallback_images:
-                    # Last resort: scan all image chunks from matched pages
-                    logger.info("  [FALLBACK] CLIP search returned nothing. Scanning image DB directly...")
-                    fallback_images = store.get_image_chunks_by_pages(
-                        pages=list(text_pages),
-                        user_id=body.user_id,
-                        doc_ids=body.doc_ids,
-                    )
-                for fi in fallback_images:
-                    fi["doc_name"] = all_docs.get(fi.get("doc_id", ""), "Unknown Document")
-                    image_chunks.append(fi)
-                    results.append(fi)
-
-        # ── VISION INTELLIGENCE: Send images to Gemini Vision ─────────────
-        # When user asks about diagrams/visuals AND we have image chunks,
-        # send the actual image to Gemini Vision for TRUE understanding.
-        # Then inject the vision analysis as context for the text LLM.
-        vision_analyses = []
-        if wants_visuals and image_chunks and is_vision_available():
-            # Get surrounding text for context
-            surrounding_text = "\n".join(
-                c["text"][:200] for c in text_chunks[:3]
-            )
-
-            # Analyze up to 3 images (to stay within free tier limits)
-            analyzed = 0
-            for img_chunk in image_chunks[:3]:
-                img_path = img_chunk.get("image_path")
-                if not img_path:
-                    continue
-
-                # Resolve absolute path
-                if img_chunk["chunk_type"] == "page_image":
-                    abs_img_path = os.path.join(PAGE_IMAGE_DIR, img_path)
-                else:
-                    abs_img_path = os.path.join(EMBED_IMAGE_DIR, img_path)
-
-                if not os.path.exists(abs_img_path):
-                    continue
-
-                logger.info(f"  [VISION] Sending {img_path} to Gemini Vision...")
-                vision_result = analyze_image(
-                    image_path=abs_img_path,
-                    user_question=body.question,
-                    context_text=surrounding_text,
+            # ── SLOW PATH: call Gemini Vision API on demand ─────────────────
+            elif img_path:
+                abs_img_path = os.path.join(
+                    PAGE_IMAGE_DIR if target["chunk_type"] == "page_image" else EMBED_IMAGE_DIR,
+                    img_path
                 )
-
-                if vision_result:
-                    page_num = img_chunk.get("page_number", "?")
-                    vision_analyses.append({
-                        "page": page_num,
-                        "analysis": vision_result,
-                        "image_path": img_path,
-                    })
-                    # Inject vision analysis into the chunk's text so the LLM sees it
-                    img_chunk["text"] = (
-                        f"[GEMINI VISION ANALYSIS — Page {page_num}]\n"
-                        f"{vision_result}\n\n"
-                        f"[Original AI Caption]: {img_chunk.get('text', '')}"
+                if os.path.exists(abs_img_path):
+                    logger.info(f"  [TIER-3] Running Gemini Vision on 1 image: {img_path}")
+                    surrounding_text = "\n".join(c["text"][:200] for c in text_chunks[:3])
+                    vision_result = analyze_image_smart(
+                        image_path=abs_img_path,
+                        user_question=body.question,
+                        context_text=surrounding_text,
                     )
-                    analyzed += 1
-                    logger.info(f"  [VISION] ✅ Got analysis for page {page_num} ({len(vision_result)} chars)")
-
-            if analyzed > 0:
-                logger.info(f"  [VISION] Analyzed {analyzed} images with Gemini Vision")
+                    if vision_result:
+                        target["text"] = (
+                            f"[GEMINI VISION ANALYSIS — Page {pg}]\n"
+                            f"{vision_result}\n\n"
+                            f"[Original caption]: {target.get('text', '')}"
+                        )
+                        logger.info(f"  [TIER-3] Vision analysis complete ({len(vision_result)} chars)")
+        elif wants_visuals and image_chunks and not wants_explain:
+            logger.info("  [SKIP-VISION] Showing image only (no explain keyword) — skipping vision model for speed.")
 
         # Generate LLM answer — now with vision-enriched context
         history = _conversation_history.get(body.user_id, [])
@@ -480,15 +493,17 @@ async def ask_question(body: QuestionRequest):
             seen.add(key)
 
             source = {
-                "doc_id":       chunk["doc_id"],
-                "doc_name":     chunk["doc_name"],
-                "page_number":  chunk["page_number"],
-                "chunk_type":   chunk["chunk_type"],
-                "score":        chunk["score"],
-                "preview":      chunk["text"][:200] + "...",
-                "image_url":    None,
-                "caption":      chunk.get("caption"),
-                "figure_label": chunk.get("figure_label"),
+                "doc_id":        chunk["doc_id"],
+                "doc_name":      chunk["doc_name"],
+                "page_number":   chunk["page_number"],
+                "chunk_type":    chunk["chunk_type"],
+                "score":         chunk["score"],
+                "preview":       chunk["text"][:200] + "...",
+                "image_url":     None,
+                "caption":       chunk.get("caption"),
+                "figure_label":  chunk.get("figure_label"),
+                "bbox":          chunk.get("bbox"),           # position on page [x0,y0,x1,y1]
+                "llava_caption": chunk.get("llava_caption"),  # pre-computed vision analysis
             }
 
             # Add image URL for visual chunks
@@ -507,13 +522,15 @@ async def ask_question(body: QuestionRequest):
         if wants_visuals or body.filter_type == "image":
             raw_images = [
                 {
-                    "url":         s["image_url"],
-                    "caption":     s["caption"] or f"Page {s['page_number']}",
-                    "page_number": s["page_number"],
-                    "doc_name":    s["doc_name"],
+                    "url":          s["image_url"],
+                    "caption":      s["caption"] or f"Page {s['page_number']}",
+                    "page_number":  s["page_number"],
+                    "doc_name":     s["doc_name"],
                     "figure_label": s.get("figure_label") or None,
-                    "chunk_type":  s.get("chunk_type", "embedded_image"),
-                    "score":       s.get("score", 0.0)
+                    "chunk_type":   s.get("chunk_type", "embedded_image"),
+                    "score":        s.get("score", 0.0),
+                    "bbox":         s.get("bbox") or None,         # [x0, y0, x1, y1] for PDF viewer
+                    "llava_caption": s.get("llava_caption") or None,  # pre-computed vision analysis
                 }
                 for s in sources if s.get("image_url")
             ]
@@ -543,7 +560,18 @@ async def ask_question(body: QuestionRequest):
 
         top_score = results[0]["score"] if results else 0.0
 
-        logger.info(f"  [RESPONSE] type={response_type} images={len(images)} sources={len(sources)}")
+        # ── Smart Suggestions — generate 3 follow-up questions ────────────────
+        suggestions = []
+        try:
+            suggestions = llm.generate_suggestions(
+                question=body.question,
+                answer=answer,
+                context_chunks=results[:6],
+            )
+        except Exception:
+            pass  # suggestions are non-critical — never crash the request
+
+        logger.info(f"  [RESPONSE] type={response_type} images={len(images)} sources={len(sources)} suggestions={len(suggestions)}")
 
         return {
             "answer":        answer,
@@ -551,6 +579,7 @@ async def ask_question(body: QuestionRequest):
             "images":        images[:6],
             "confidence":    round(min(top_score, 1.0), 3),
             "response_type": response_type,
+            "suggestions":   suggestions,
         }
 
     except Exception as e:

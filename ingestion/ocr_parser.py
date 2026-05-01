@@ -73,28 +73,54 @@ def _extract_embedded_images(fitz_page, fitz_doc, doc_id: str, page_num: int) ->
                 # A: OCR the image itself
                 ocr_text = _ocr_image(out_path)
 
-                # B: Search nearby text for "Figure X" / caption
-                nearby_text = ""
+                # B: Get bounding box (position on page) — critical for PDF viewer alignment
+                bbox = None
                 rect = fitz_page.get_image_rects(xref)
+                if rect:
+                    r = rect[0]
+                    bbox = [round(r.x0, 2), round(r.y0, 2), round(r.x1, 2), round(r.y1, 2)]
+
+                # C: Search nearby text for "Figure X" / caption using bbox
+                nearby_text = ""
                 if rect:
                     r = rect[0]
                     below = fitz_page.get_text("text", clip=fitz.Rect(r.x0, r.y1, r.x1, r.y1 + 60)).strip()
                     above = fitz_page.get_text("text", clip=fitz.Rect(r.x0, max(0, r.y0 - 40), r.x1, r.y0)).strip()
                     nearby_text = " | ".join(t for t in [below, above] if t)
 
-                # C: BLIP AI caption
+                # D: BLIP AI caption (fast, local, lightweight)
                 blip_caption = caption_image(out_path, context_hint=nearby_text[:60] if nearby_text else "")
 
-                # D: Detect figure label (Fig 1, Figure 2.3)
+                # E: Detect figure label (Fig 1, Figure 2.3)
                 figure_label = detect_figure_label(f"{nearby_text} {ocr_text}")
 
-                # E: Build FINAL rich caption
+                # F: Gemini Vision — deep visual understanding at ingestion time
+                # Runs once per image on upload. Stored in ChromaDB as gemini_caption.
+                # If GEMINI_API_KEY is not set, gracefully skips (returns None).
+                gemini_caption = None
+                try:
+                    from generation.vision_analyzer import analyze_image_for_ingestion, is_vision_available
+                    if is_vision_available():
+                        abs_img_path = os.path.join(EMBED_IMAGE_DIR, rel_path)
+                        page_context = nearby_text or blip_caption or ""
+                        gemini_caption = analyze_image_for_ingestion(
+                            image_path=abs_img_path,
+                            context_text=page_context,
+                        )
+                        if gemini_caption:
+                            logger.info(f"  [GEMINI-INGEST] p{page_num} img{img_idx}: {gemini_caption[:80]}...")
+                except Exception as ve:
+                    logger.debug(f"  [GEMINI-INGEST] Skipped: {ve}")
+
+                # G: Build FINAL rich caption (nearby text + BLIP + Gemini merged)
                 parts = []
                 if figure_label:
                     parts.append(f"[{figure_label.replace('_', ' ').title()}]")
                 if nearby_text:
                     parts.append(nearby_text)
-                if blip_caption:
+                if gemini_caption:
+                    parts.append(f"Gemini analysis: {gemini_caption[:500]}")
+                elif blip_caption:
                     parts.append(f"AI description: {blip_caption}")
                 if ocr_text and len(ocr_text) > 10:
                     parts.append(f"Text in image: {ocr_text[:300]}")
@@ -108,7 +134,10 @@ def _extract_embedded_images(fitz_page, fitz_doc, doc_id: str, page_num: int) ->
                     "caption": full_caption,
                     "ocr_text": ocr_text,
                     "blip_caption": blip_caption,
+                    "gemini_caption": gemini_caption,
+                    "llava_caption": None,   # removed
                     "figure_label": figure_label,
+                    "bbox": bbox,
                     "width": img.width,
                     "height": img.height,
                 })

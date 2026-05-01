@@ -250,7 +250,7 @@ async function sendQuestion() {
     removeThinking(thinkingId);
     if (!res.ok) throw new Error(await res.text());
     const data = await res.json();
-    appendAssistantMessage(data.answer, data.sources, data.confidence, data.images || [], data.response_type || 'text');
+    appendAssistantMessage(data.answer, data.sources, data.confidence, data.images || [], data.response_type || 'text', data.suggestions || []);
   } catch (e) {
     removeThinking(thinkingId);
     appendMessage('assistant', `❌ Error: ${e.message}`);
@@ -271,7 +271,7 @@ function appendMessage(role, text) {
   msgs.scrollTop = msgs.scrollHeight;
 }
 
-function appendAssistantMessage(answer, sources, confidence, images, responseType) {
+function appendAssistantMessage(answer, sources, confidence, images, responseType, suggestions) {
   const msgs = document.getElementById('chat-messages');
   const div = document.createElement('div');
   div.className = 'msg assistant';
@@ -283,6 +283,7 @@ function appendAssistantMessage(answer, sources, confidence, images, responseTyp
       <span class="source-tag" title="${escHtml(s.preview)}">
         ${s.chunk_type === 'table' ? '📊' : '📄'} ${escHtml((s.doc_name||'').substring(0,18))} · p.${s.page_number}
         <span class="src-score">${(s.score*100).toFixed(0)}%</span>
+        <button class="btn-show-doc" onclick="showInDocument('${s.doc_id}', ${s.page_number}, '${s.bbox || ''}')">Show in Doc</button>
       </span>`).join('');
 
   // ── CONTROLLED: Only render images when response_type === 'image' ──
@@ -294,6 +295,19 @@ function appendAssistantMessage(answer, sources, confidence, images, responseTyp
              onerror="this.parentElement.style.display='none'"/>
         <div class="img-caption">📸 ${img.figure_label ? escHtml(img.figure_label.replace(/_/g,' ')) + ' · ' : ''}${escHtml(img.caption).substring(0,40)} · p.${img.page_number}</div>
       </div>`).join('');
+  }
+
+  // ── Smart Suggestions ────────────────────────────────────────────────
+  let suggestHtml = '';
+  if (suggestions && suggestions.length > 0) {
+    const chips = suggestions.map(s =>
+      `<button class="suggestion-chip" onclick="useSuggestion(this)">${escHtml(s)}</button>`
+    ).join('');
+    suggestHtml = `
+      <div class="suggestions-row">
+        <span class="suggestions-label">💡 You may also ask:</span>
+        <div class="suggestions-chips">${chips}</div>
+      </div>`;
   }
 
   const confPct = Math.round((confidence || 0) * 100);
@@ -308,7 +322,8 @@ function appendAssistantMessage(answer, sources, confidence, images, responseTyp
       <span class="conf-label">Confidence</span>
       <div class="conf-track"><div class="conf-fill" style="width:${confPct}%;background:${confColor}"></div></div>
       <span class="conf-label" style="color:${confColor}">${confPct}%</span>
-    </div>`;
+    </div>
+    ${suggestHtml}`;
   msgs.appendChild(div);
   msgs.scrollTop = msgs.scrollHeight;
 }
@@ -333,6 +348,20 @@ function appendThinking() {
 }
 function removeThinking(id) {
   document.getElementById(id)?.remove();
+}
+
+function useSuggestion(btn) {
+  const q = btn.textContent.trim();
+  const input = document.getElementById('question-input');
+  input.value = q;
+  input.style.height = 'auto';
+  input.style.height = Math.min(input.scrollHeight, 200) + 'px';
+  input.focus();
+  // Disable all suggestion chips in this message to prevent double-click
+  btn.closest('.suggestions-row')
+     ?.querySelectorAll('.suggestion-chip')
+     .forEach(c => c.disabled = true);
+  sendQuestion();
 }
 
 async function clearHistory() {
@@ -403,13 +432,16 @@ async function runSummarize() {
 function renderMarkdown(md) {
   if (!md) return '';
   let html = escHtml(md);
-  // Tables
+  // Tables — wrap in scrollable enterprise container
   html = html.replace(/\|(.+)\|\n\|[-| :]+\|\n((?:\|.+\|\n?)+)/g, (_, header, rows) => {
-    const ths = header.split('|').filter(c => c.trim()).map(c => `<th>${c.trim()}</th>`).join('');
-    const trs = rows.trim().split('\n').map(r =>
-      '<tr>' + r.split('|').filter(c => c.trim()).map(c => `<td>${c.trim()}</td>`).join('') + '</tr>'
-    ).join('');
-    return `<table><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table>`;
+    const headers = header.split('|').filter(c => c.trim());
+    const ths = headers.map(c => `<th><span>${c.trim()}</span></th>`).join('');
+    const trs = rows.trim().split('\n').map((r, i) => {
+      const cells = r.split('|').filter(c => c.trim());
+      const tds = cells.map(c => `<td>${c.trim()}</td>`).join('');
+      return `<tr class="${i % 2 === 0 ? 'row-even' : 'row-odd'}">${tds}</tr>`;
+    }).join('');
+    return `<div class="table-wrap"><div class="table-header-bar"><span class="table-icon">📊</span><span class="table-label">Data Table</span><span class="table-cols">${headers.length} columns</span></div><div class="table-scroll"><table><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table></div></div>`;
   });
   // Headings
   html = html.replace(/^### (.+)$/gm, '<h3>$1</h3>');
@@ -433,10 +465,78 @@ function renderMarkdown(md) {
 }
 
 function escHtml(str) {
-  return String(str)
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  if (!str) return '';
+  return str.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');
 }
+
+// ── PDF Viewer Logic ────────────────────────────────────────────────────────
+function showInDocument(docId, pageNumber, bboxString) {
+  const modal = document.getElementById('pdf-modal');
+  const container = document.getElementById('pdf-page-container');
+  const title = document.getElementById('pdf-modal-title');
+  
+  title.textContent = `Document Viewer — Page ${pageNumber}`;
+  container.innerHTML = ''; // clear
+
+  // The backend renders page images with a zoom=2.0
+  // So the rendered PNG is exactly 2x the PDF point dimensions.
+  const SCALE = 2.0;
+
+  // 1. Create the page image
+  const img = document.createElement('img');
+  // Format page number with leading zeros (e.g. 0001)
+  const pageStr = String(pageNumber).padStart(4, '0');
+  img.src = `${API}/page-images/${docId}/page_${pageStr}.png`;
+  
+  img.onload = () => {
+    // 2. If bbox exists, draw the highlight box
+    if (bboxString && bboxString !== 'null') {
+      try {
+        const bbox = JSON.parse(bboxString); // [x0, y0, x1, y1]
+        if (Array.isArray(bbox) && bbox.length === 4) {
+          const [x0, y0, x1, y1] = bbox;
+          
+          const highlight = document.createElement('div');
+          highlight.className = 'pdf-highlight';
+          
+          // Calculate scaled coordinates based on image actual size
+          // The image width/height in CSS is dictated by its max-width: 100%
+          // We need percentage-based positioning so it scales nicely if the window resizes
+          
+          const rawImgW = img.naturalWidth;
+          const rawImgH = img.naturalHeight;
+          
+          const leftPct = ((x0 * SCALE) / rawImgW) * 100;
+          const topPct = ((y0 * SCALE) / rawImgH) * 100;
+          const widthPct = (((x1 - x0) * SCALE) / rawImgW) * 100;
+          const heightPct = (((y1 - y0) * SCALE) / rawImgH) * 100;
+
+          highlight.style.left = `${leftPct}%`;
+          highlight.style.top = `${topPct}%`;
+          highlight.style.width = `${widthPct}%`;
+          highlight.style.height = `${heightPct}%`;
+          
+          container.appendChild(highlight);
+          
+          // Scroll modal body smoothly to the highlight
+          setTimeout(() => {
+            highlight.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          }, 300);
+        }
+      } catch (e) {
+        console.error("Failed to parse bbox:", e);
+      }
+    }
+  };
+
+  container.appendChild(img);
+  modal.classList.remove('hidden');
+}
+
+function closePdfModal() {
+  document.getElementById('pdf-modal').classList.add('hidden');
+}
+
 
 // ── Toast ─────────────────────────────────────────────────────────────────────
 function showToast(msg, type = '') {
